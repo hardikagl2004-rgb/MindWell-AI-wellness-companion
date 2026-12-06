@@ -2,7 +2,7 @@
 MindWell: AI wellness companion (single-file Streamlit app)
 
 Install : pip install "streamlit>=1.68" google-genai pandas reportlab
-Key     : set GEMINI_API_KEY as an environment variable or in .streamlit/secrets.toml
+Key     : never write it in this file. Use Secrets online, or .streamlit/secrets.toml on your computer
 Run     : streamlit run app.py
 """
 
@@ -24,9 +24,6 @@ try:
 except ImportError:
     genai = None
     types = None
-
-# Paste your key between the quotes. Do NOT upload this file to GitHub with a real key in it.
-GEMINI_API_KEY = ""
 
 # ───────────────────────── Page + theme ─────────────────────────
 # Dark theme set from code, so no extra config file is needed
@@ -285,8 +282,6 @@ NEGATION = r"\b(not|no|never)\b|n't|नहीं|नाही"
 # ───────────────────────── Helpers ─────────────────────────
 def get_secret(name, default=""):
     """Server-side only. Users are never asked for a key."""
-    if name == "GEMINI_API_KEY" and GEMINI_API_KEY.strip():
-        return GEMINI_API_KEY.strip()
     if os.getenv(name):
         return os.getenv(name).strip()
     try:
@@ -319,7 +314,7 @@ def explain(err):
     if "not installed" in text:
         return "Run: pip install google-genai"
     if "not set" in text:
-        return "No API key found. Paste it into GEMINI_API_KEY at the top of app.py, or use .streamlit/secrets.toml."
+        return "No API key found. Add GEMINI_API_KEY under Secrets (online) or in .streamlit/secrets.toml (your computer)."
     if "api key" in text or "api_key" in text or "permission_denied" in text:
         return "Google rejected the API key. Create a new one in Google AI Studio."
     if "timed out" in text or "timeout" in text or "deadline" in text:
