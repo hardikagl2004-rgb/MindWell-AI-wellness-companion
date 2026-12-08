@@ -324,6 +324,8 @@ def explain(err):
         return "Google rejected the API key. Create a new one in Google AI Studio."
     if "timed out" in text or "timeout" in text or "deadline" in text:
         return "Gemini took too long to answer. Check your internet and try again."
+    if "unexpected format" in text or "expecting value" in text or "json" in text or "keyerror" in text:
+        return "The AI's answer was in an unexpected format. Press the button again."
     if "429" in text or "quota" in text:
         return "The Gemini usage limit was reached. Wait a while and try again."
     return "Could not reach Gemini. Check your internet and the terminal log."
@@ -2167,6 +2169,17 @@ def basic_schedule(d, t):
                                    "If sleep problems last more than 3 weeks, speak to a doctor."]}
 
 
+def _clock(text):
+    """Turn '6:30', '6.30 pm' or '22:00' into 'HH:MM', or return None."""
+    m = re.search(r"(\d{1,2})\s*[:.]\s*(\d{2})\s*([ap]\.?m\.?)?", str(text).lower())
+    if not m:
+        return None
+    h, mi, ap = int(m.group(1)), int(m.group(2)), m.group(3)
+    if ap:
+        h = h % 12 + (12 if ap.startswith("p") else 0)
+    return f"{h:02d}:{mi:02d}" if h < 24 and mi < 60 else None
+
+
 def ai_schedule(d, t, language):
     key = get_secret("GEMINI_API_KEY")
     if genai is None:
@@ -2193,10 +2206,14 @@ def ai_schedule(d, t, language):
             r = get_client(key, 45000).models.generate_content(
                 model=model, contents="Person data:\n" + json.dumps(facts, ensure_ascii=False, default=str), config=cfg)
             data = json.loads(r.text)
-            items = [{"time": str(x["time"]).strip(), "title": str(x["title"]).strip(), "why": str(x.get("why", "")).strip()}
-                     for x in data["items"] if re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d", str(x["time"]).strip())]
-            if len(items) < 5:
-                raise ValueError("too few valid items")
+            if isinstance(data, list):
+                data = {"items": data}
+            raw = data.get("items") or data.get("schedule") or []
+            items = [{"time": _clock(x.get("time")), "title": str(x.get("title", "")).strip(),
+                      "why": str(x.get("why", "")).strip()} for x in raw if isinstance(x, dict)]
+            items = [x for x in items if x["time"] and x["title"]]
+            if len(items) < 4:
+                raise ValueError("unexpected format: too few valid items")
             anchors = {x["time"]: x for x in basic_schedule(d, t)["items"]}
             near = lambda a, b: min((_mins(a) - _mins(b)) % 1440, (_mins(b) - _mins(a)) % 1440) < 20
             items = [x for x in items if not (near(x["time"], t["wind"]) or near(x["time"], t["bed"]))
