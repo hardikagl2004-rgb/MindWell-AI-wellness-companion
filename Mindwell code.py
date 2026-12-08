@@ -328,7 +328,8 @@ def explain(err):
         return "The AI's answer was in an unexpected format. Press the button again."
     if "429" in text or "quota" in text:
         return "The Gemini usage limit was reached. Wait a while and try again."
-    return "Could not reach Gemini. Check your internet and the terminal log."
+    detail = re.sub(r"AIza[\w-]+|AQ\.[\w-]+", "[key hidden]", str(err))[:220]
+    return f"Could not get an answer from Gemini. Technical detail: {detail}"
 
 
 def basic_reply(text, language):
@@ -1283,6 +1284,102 @@ def go(page):
     st.session_state.page = page
 
 
+JARVIS = r"""
+<style>
+*{box-sizing:border-box}html,body{margin:0;background:transparent;font-family:'Segoe UI',system-ui,sans-serif;color:#eafffb}
+.box{position:relative;overflow:hidden;border-radius:24px;padding:18px;text-align:center;
+ background:radial-gradient(circle at 50% 0%,rgba(46,242,208,.16),transparent 60%),#0a0620;
+ border:1px solid rgba(46,242,208,.35);box-shadow:0 0 40px rgba(46,242,208,.12) inset}
+canvas{display:block;margin:0 auto;width:min(100%,300px);height:200px}
+h3{margin:2px 0 4px;font-size:1.25rem;letter-spacing:.04em}
+.st{font-size:.8rem;color:#2ef2d0;min-height:1.1em}
+.sub{margin:10px auto 0;min-height:4.6em;max-width:640px;font-size:1.02rem;line-height:1.5;color:#e5dcff}
+.bar{display:flex;gap:6px;justify-content:center;margin:10px 0}.bar i{width:26px;height:4px;border-radius:4px;background:#3a3166}
+.bar i.on{background:#2ef2d0;box-shadow:0 0 8px #2ef2d0}.bar i.done{background:#7b5cff}
+.row{display:flex;gap:10px;justify-content:center;flex-wrap:wrap;margin-top:6px}
+button{font:inherit;font-weight:700;border:0;border-radius:999px;padding:11px 22px;cursor:pointer;color:#fff;
+ background:linear-gradient(90deg,#7b5cff,#ff4d9d)}
+button.alt{background:transparent;border:1px solid rgba(46,242,208,.5);color:#2ef2d0}
+button:focus-visible{outline:3px solid #ffd84d;outline-offset:2px}
+.note{font-size:.78rem;color:#9a90c9;margin-top:8px}
+</style>
+<div class="box">
+ <canvas id="c" width="600" height="400" aria-hidden="true"></canvas>
+ <h3>MindWell AI</h3><div class="st" id="st" aria-live="polite">Standing by</div>
+ <div class="bar" id="bar"></div>
+ <div class="sub" id="sub">Press the button and let me introduce myself.</div>
+ <div class="row">
+  <button id="go">🔊 Hear MindWell introduce itself</button>
+  <button class="alt" id="stop" hidden>⏹ Stop</button>
+  <button class="alt" id="lang">🌐 English</button>
+ </div>
+ <div class="note" id="note">Voice plays on your device. Turn your volume up.</div>
+</div>
+<script>
+const T={
+ en:["Hello. I am MindWell, your A I wellness companion. I am not a doctor, but I am always here to listen.",
+  "You can talk to me in any language, by typing or by voice. I understand how you feel and show it as a live scorecard of mood, stress, anxiety and energy.",
+  "In the Body and Brain tab, I estimate stress chemicals like cortisol and serotonin from your sleep, habits and routine. These are estimates, not lab results.",
+  "Take the standard self tests, PHQ nine and G A D seven, for a clearer picture of how you have been feeling.",
+  "After we talk, I ask you exactly five short questions about what you shared, and then write a full personal analysis. You can download it as a P D F.",
+  "I can also build a sleep schedule from your problems, and remind you when it is time to wind down.",
+  "Create an account to save your progress and see how you improve over time. Or continue as a guest.",
+  "If you are ever in danger, call Tele Manas, one four four one six, or emergency, one one two. You are not alone. Press Enter MindWell when you are ready."],
+ hi:["नमस्ते। मैं माइंडवेल हूँ, आपका ए आई वेलनेस साथी। मैं डॉक्टर नहीं हूँ, लेकिन सुनने के लिए हमेशा यहाँ हूँ।",
+  "आप मुझसे किसी भी भाषा में, लिखकर या बोलकर बात कर सकते हैं। मैं आपके मूड, तनाव, चिंता और ऊर्जा को स्कोरकार्ड में दिखाता हूँ।",
+  "बॉडी और ब्रेन टैब में मैं आपकी नींद और आदतों से कोर्टिसोल और सेरोटोनिन जैसे केमिकल का अनुमान लगाता हूँ। यह लैब रिपोर्ट नहीं है।",
+  "पी एच क्यू नौ और जी ए डी सात जैसे मानक टेस्ट भी दे सकते हैं।",
+  "बातचीत के बाद मैं पाँच छोटे सवाल पूछता हूँ और फिर आपका पूरा विश्लेषण तैयार करता हूँ, जिसे आप पी डी एफ में डाउनलोड कर सकते हैं।",
+  "मैं आपकी समस्याओं के हिसाब से नींद का शेड्यूल बनाता हूँ और सोने का समय याद दिलाता हूँ।",
+  "अपनी प्रगति सहेजने के लिए खाता बनाइए, या अतिथि के रूप में आगे बढ़िए।",
+  "अगर आप खतरे में हैं, तो तेले मानस, एक चार चार एक छह, या आपातकाल, एक एक दो पर कॉल कीजिए। आप अकेले नहीं हैं। तैयार होने पर एंटर माइंडवेल दबाइए।"]
+};
+let lang="en",run=0,speaking=false,amp=0;
+const $=id=>document.getElementById(id),S=window.speechSynthesis;
+const sub=$("sub"),st=$("st"),bar=$("bar"),go=$("go"),stop=$("stop");
+const calm=matchMedia("(prefers-reduced-motion: reduce)").matches;
+function bars(i){bar.innerHTML=T[lang].map((_,k)=>`<i class="${k<i?"done":k==i?"on":""}"></i>`).join("")}
+bars(-1);
+if(!S){go.disabled=true;$("note").textContent="This browser cannot speak. Please read the page below."}
+function pick(){const v=S.getVoices(),want=lang=="hi"?/^hi/i:/^en/i;
+ const pool=v.filter(x=>want.test(x.lang));
+ const pref=lang=="hi"?pool:(pool.find(x=>/Daniel|UK English Male|Google UK English Male|Ryan|George|Guy|Alex/i.test(x.name))||pool.find(x=>/en-GB/i.test(x.lang))||pool[0]);
+ return lang=="hi"?(pool[0]||null):(pref||null)}
+function say(i,my){
+ if(my!==run)return; if(i>=T[lang].length){finish();return}
+ bars(i);sub.textContent=T[lang][i];st.textContent="Speaking";
+ const u=new SpeechSynthesisUtterance(T[lang][i]);const v=pick();
+ if(v){u.voice=v;u.lang=v.lang}else u.lang=lang=="hi"?"hi-IN":"en-GB";
+ u.pitch=lang=="hi"?0.8:0.55;u.rate=lang=="hi"?0.92:0.93;u.volume=1;
+ u.onstart=()=>{speaking=true};u.onend=()=>{speaking=false;setTimeout(()=>say(i+1,my),250)};
+ u.onerror=()=>{speaking=false;if(my===run){st.textContent="Voice unavailable";$("note").textContent="Your device has no voice for this language. Read the text above."}};
+ S.speak(u)}
+function finish(){run++;speaking=false;stop.hidden=true;go.textContent="🔁 Hear it again";st.textContent="Standing by";bars(T[lang].length)}
+go.onclick=()=>{S.cancel();run++;const my=run;stop.hidden=false;go.textContent="🔊 Restart";say(0,my)};
+stop.onclick=()=>{run++;S.cancel();speaking=false;stop.hidden=true;go.textContent="🔊 Hear MindWell introduce itself";st.textContent="Stopped";bars(-1)};
+$("lang").onclick=()=>{lang=lang=="en"?"hi":"en";$("lang").textContent=lang=="en"?"🌐 English":"🌐 हिन्दी";
+ if(S)S.cancel();run++;stop.hidden=true;go.textContent="🔊 Hear MindWell introduce itself";bars(-1);
+ sub.textContent=lang=="en"?"Press the button and let me introduce myself.":"बटन दबाइए और मुझे अपना परिचय देने दीजिए।"};
+if(S)S.onvoiceschanged=()=>{};
+window.addEventListener("pagehide",()=>{if(S)S.cancel()});
+const cv=$("c"),x=cv.getContext("2d");let t=0;
+function draw(){t+=.02;amp+=((speaking?1:0)-amp)*.08;const W=600,H=400,cx=W/2,cy=H/2;x.clearRect(0,0,W,H);
+ const base=70+(calm?0:Math.sin(t)*3)+amp*(calm?4:14*Math.abs(Math.sin(t*7.3)+Math.sin(t*3.1))/2);
+ const g=x.createRadialGradient(cx,cy,5,cx,cy,base*1.7);g.addColorStop(0,"rgba(46,242,208,.9)");g.addColorStop(.45,"rgba(123,92,255,.55)");g.addColorStop(1,"rgba(255,77,157,0)");
+ x.fillStyle=g;x.beginPath();x.arc(cx,cy,base*1.7,0,7);x.fill();
+ x.fillStyle="#0a0620";x.beginPath();x.arc(cx,cy,base*.55,0,7);x.fill();
+ x.strokeStyle="#2ef2d0";x.lineWidth=3;x.beginPath();x.arc(cx,cy,base*.55,0,7);x.stroke();
+ for(let r=0;r<3;r++){x.strokeStyle=["#2ef2d0","#7b5cff","#ff4d9d"][r];x.globalAlpha=.8;x.lineWidth=2;x.beginPath();
+  const rad=base*(1+.28*r)+8,a0=(calm?0:t*(r%2?-1:1)*(.8+r*.4)),n=r==1?6:4;
+  for(let k=0;k<n;k++){const s=a0+k*6.283/n;x.moveTo(cx+Math.cos(s)*rad,cy+Math.sin(s)*rad);x.arc(cx,cy,rad,s,s+6.283/n*.55)}x.stroke()}
+ x.globalAlpha=1;
+ if(speaking||amp>.05){x.fillStyle="#2ef2d0";for(let k=-6;k<=6;k++){const h=4+amp*(8+22*Math.abs(Math.sin(t*9+k*1.3)));x.fillRect(cx+k*9-3,cy-h/2,6,h)}}
+ requestAnimationFrame(draw)}
+draw();
+</script>
+"""
+
+
 def intro_page():
     st.markdown("<style>section[data-testid='stSidebar'],"
                 "[data-testid='stSidebarCollapsedControl'],[data-testid='stExpandSidebarButton']"
@@ -1290,6 +1387,7 @@ def intro_page():
     st.iframe(INTRO_HERO, height=590)
     _, mid, _ = st.columns([1, 1, 1])
     mid.button("🚀 Enter MindWell", on_click=enter_app, width="stretch", key="enter_top")
+    st.iframe(JARVIS, height=470)
     langs = len(LANGUAGES) - 2
     stats = "".join(f'<div class="stat"><b>{v}</b><span>{t}</span></div>' for v, t in [
         (str(langs), "languages in the menu"), ("24x7", "Tele-MANAS 14416 shown when needed"),
