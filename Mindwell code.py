@@ -16,7 +16,7 @@ import re
 import secrets
 import sqlite3
 import time
-from datetime import datetime
+from datetime import datetime, time as dtime
 
 import altair as alt
 import pandas as pd
@@ -1398,11 +1398,13 @@ def init_db():
     _run(f"create table if not exists users(id {idt}, username text unique not null, name text, pw_hash text not null, "
          f"pw_salt text not null, rec_hash text, rec_salt text, age integer, lang text, created text, "
          f"failed integer default 0, locked_until {real} default 0, verified integer default 1, code_hash text, "
-         f"code_salt text, code_expires {real} default 0, code_purpose text)")
+         f"code_salt text, code_expires {real} default 0, code_purpose text, remind_on integer default 0, "
+         "remind_time text, remind_tz text, remind_msg text, last_reminded text)")
     _run(f"create table if not exists sessions(id {idt}, user_id integer not null, created text, wellness integer, "
          "state text, risk text, checkup_score integer, data text)")
     for col in ("verified integer default 1", "code_hash text", "code_salt text",
-                f"code_expires {real} default 0", "code_purpose text"):
+                f"code_expires {real} default 0", "code_purpose text", "remind_on integer default 0",
+                "remind_time text", "remind_tz text", "remind_msg text", "last_reminded text"):
         try:
             _run(f"alter table users add column {col}")  # for databases made by an older version
         except Exception:
@@ -2098,16 +2100,153 @@ def auth_page():
                 st.rerun()
 
 
+# ───────────────────────── Sleep schedule and reminders ─────────────────────────
+TIMEZONES = ["Asia/Kolkata", "Asia/Dubai", "Asia/Singapore", "Europe/London", "America/New_York",
+             "America/Los_Angeles", "Australia/Sydney"]
+
+
+def _hm(mins):
+    mins %= 1440
+    return f"{mins // 60:02d}:{mins % 60:02d}"
+
+
+def _mins(hm):
+    h, m = hm.split(":")
+    return int(h) * 60 + int(m)
+
+
+def sleep_times(wake, hours):
+    """wake is a datetime.time. Returns clock strings for waking, winding down and bedtime."""
+    w = wake.hour * 60 + wake.minute
+    bed = w - int(round(hours * 60))
+    return {"wake": _hm(w), "bed": _hm(bed), "wind": _hm(bed - 30)}
+
+
+def _order(items, t):
+    """Sort by time of day counted from waking up, so late-night items stay last."""
+    w = _mins(t["wake"])
+    return sorted(items, key=lambda x: (_mins(x["time"]) - w) % 1440)
+
+
+def basic_schedule(d, t):
+    wake, bed = _mins(t["wake"]), _mins(t["bed"])
+    day = (bed - wake) % 1440  # minutes from waking up to bedtime
+    L = d["latest"]
+    said = " ".join(d["said"]).lower()
+    studying = any(w in said for w in ("exam", "study", "college", "assignment", "project", "class", "marks"))
+    worried = bool(L and (L["stress"] >= 60 or L["anxiety"] >= 60))
+    tired = bool(L and L["energy"] <= 40)
+    rows = [(0, "Wake up", "A fixed wake-up time trains your body clock. Open the curtains and drink a glass of water."),
+            (30, "Morning light and breakfast", "Ten minutes of daylight early in the day helps you feel sleepy at night.")]
+    if studying:
+        rows += [(150, "Study block 1 (50 minutes)", "Take on the hardest topic while your mind is fresh, then rest for 10 minutes."),
+                 (day - 480, "Last tea or coffee", "Caffeine stays in the body for hours. Stopping here protects tonight's sleep."),
+                 (day - 330, "Study block 2 (50 minutes)", "Revise or practise, then take a real break. Stop new topics by dinner.")]
+    else:
+        rows += [(day - 480, "Last tea or coffee", "Caffeine stays in the body for hours. Stopping here protects tonight's sleep.")]
+    rows += [(360, "Walk or movement (20 minutes)", "Gentle exercise lifts energy" + (" and eases stress." if worried else ".")
+              if not tired else "Even a slow walk beats resting when energy is low.")]
+    if worried:
+        rows.append((day - 420, "Five-minute breathing break", "Breathe in for 4, out for 6, ten times. It calms the body's stress response."))
+    rows += [(day - 180, "Dinner", "Eat lightly and finish about three hours before bed."),
+             (day - 60, "Screens down", "Put the phone away and dim the lights. Bright screens delay sleep."),
+             (day - 45, "Write it down", "Jot down tomorrow's worries and tasks so your mind can let go."),
+             (day - 30, "Wind down", "Warm shower, stretching or slow breathing. Keep the room cool and dark."),
+             (day, "Bedtime", "Lights out. If you are awake after 20 minutes, sit up quietly and try again.")]
+    items = [{"time": _hm(wake + o), "title": ti, "why": wy} for o, ti, wy in rows if 0 <= o <= day]
+    seen, out = set(), []
+    for it in _order(items, t):
+        if it["time"] not in seen:
+            seen.add(it["time"])
+            out.append(it)
+    head = ("You mentioned study pressure and stress, so the plan protects focus and wind-down time. "
+            if studying and worried else "The plan follows your wake-up time and the sleep you want. ")
+    return {"summary": head + "Small fixed times matter more than perfect ones.",
+            "items": out, "tips": ["Keep the same wake-up time, even on weekends.",
+                                   "Use the bed only for sleep.",
+                                   "If sleep problems last more than 3 weeks, speak to a doctor."]}
+
+
+def ai_schedule(d, t, language):
+    key = get_secret("GEMINI_API_KEY")
+    if genai is None:
+        raise RuntimeError("The google-genai package is not installed.")
+    if not key:
+        raise RuntimeError("GEMINI_API_KEY is not set on the server.")
+    facts = {"what_they_said": d["said"], "state": d["latest"], "tests": {k: v["level"] for k, v in d["tests"].items()},
+             "checkup": d["checkup"], "sleep_hours_last_night": d["body"]["sleep"], "age": d["age"],
+             "habits_done": d["body"]["habits"], "times": t}
+    lang = "the language the person used in the chat" if language == "Auto detect" else language
+    system = ("You are MindWell, a caring wellness companion (not a doctor). Build ONE daily schedule that fits this "
+              "person's real problems from the chat (for example exams, anxiety, low energy, late-night phone use) "
+              "and helps them sleep better. Use 24-hour HH:MM times. Include wake-up at times.wake, a wind-down at "
+              "times.wind and bedtime at times.bed exactly. Add 5 to 7 other items between them (caffeine cut-off, "
+              "meals, movement, study or work blocks, a worry-writing slot, screens off). Each item has a short title "
+              "and a one-sentence reason tied to what they said. Never diagnose or prescribe. Write in "
+              f"{lang}. Return only JSON: "
+              '{"summary":"2 sentences","items":[{"time":"HH:MM","title":"...","why":"..."}],"tips":["...","...","..."]}')
+    last = None
+    for model, level in (("gemini-3.8-flash", "low"), ("gemini-3.5-flash-lite", "minimal")):
+        try:
+            cfg = types.GenerateContentConfig(system_instruction=system, response_mime_type="application/json",
+                                              thinking_config=types.ThinkingConfig(thinking_level=level))
+            r = get_client(key, 45000).models.generate_content(
+                model=model, contents="Person data:\n" + json.dumps(facts, ensure_ascii=False, default=str), config=cfg)
+            data = json.loads(r.text)
+            items = [{"time": str(x["time"]).strip(), "title": str(x["title"]).strip(), "why": str(x.get("why", "")).strip()}
+                     for x in data["items"] if re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d", str(x["time"]).strip())]
+            if len(items) < 5:
+                raise ValueError("too few valid items")
+            anchors = {x["time"]: x for x in basic_schedule(d, t)["items"]}
+            near = lambda a, b: min((_mins(a) - _mins(b)) % 1440, (_mins(b) - _mins(a)) % 1440) < 20
+            items = [x for x in items if not (near(x["time"], t["wind"]) or near(x["time"], t["bed"]))
+                     or x["time"] in (t["wind"], t["bed"])]
+            by_time = {x["time"]: x for x in items}
+            for hm in (t["wake"], t["wind"], t["bed"]):  # the key times always match the chosen sleep window
+                if hm in anchors and (hm not in by_time or hm != t["wake"]):
+                    by_time[hm] = anchors[hm]
+            tips = [str(x) for x in data.get("tips", [])][:4] or basic_schedule(d, t)["tips"]
+            return {"summary": str(data.get("summary", "")).strip(), "items": _order(list(by_time.values()), t), "tips": tips}
+        except Exception as err:
+            last = err
+            print(model, "schedule failed:", err)
+    raise RuntimeError(f"AI request failed: {last}")
+
+
+def schedule_ics(t, items):
+    day = datetime.now().strftime("%Y%m%d")
+    esc = lambda s: str(s).replace("\\", "").replace(";", ",").replace("\n", " ")
+    lines = ["BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//MindWell//Sleep//EN", "CALSCALE:GREGORIAN"]
+    pick = {t["wake"]: "Wake up", t["wind"]: "Wind down: start getting ready for sleep", t["bed"]: "Bedtime: lights out"}
+    for hm, title in pick.items():
+        why = next((x["why"] for x in items if x["time"] == hm), "")
+        lines += ["BEGIN:VEVENT", f"UID:mindwell-{hm.replace(':', '')}@mindwell", f"DTSTAMP:{day}T000000Z",
+                  f"DTSTART:{day}T{hm.replace(':', '')}00", "DURATION:PT15M", "RRULE:FREQ=DAILY",
+                  f"SUMMARY:{esc(title)}", f"DESCRIPTION:{esc(why)}", "BEGIN:VALARM", "TRIGGER:PT0M", "ACTION:DISPLAY",
+                  f"DESCRIPTION:{esc(title)}", "END:VALARM", "END:VEVENT"]
+    lines.append("END:VCALENDAR")
+    return "\r\n".join(lines) + "\r\n"
+
+
+def set_reminder(uid, on, wind, tz, msg):
+    run("update users set remind_on=?, remind_time=?, remind_tz=?, remind_msg=?, last_reminded=null where id=?",
+        (1 if on else 0, wind, tz, msg, uid))
+
+
+def get_reminder(uid):
+    return run("select remind_on, remind_time, remind_tz from users where id=?", (uid,), "one") or {}
+
+
 # ───────────────────────── State ─────────────────────────
 for key, default in {"messages": [], "analysis": [], "tests": {}, "crisis": False,
                      "speak": None, "last_reply": None, "error": None, "audio_round": 0, "page": "intro", "user": None, "guest": False, "history": [], "lang": "Auto detect", "voice": False,
-                     "p_sleep": 7.0, "p_water": 6, "p_exercise": 0, "p_caffeine": 1, "p_social": 2}.items():
+                     "sl_wake": dtime(6, 30), "sl_hours": 8.0, "sl_zone": "Asia/Kolkata", "p_sleep": 7.0, "p_water": 6, "p_exercise": 0, "p_caffeine": 1, "p_social": 2}.items():
     st.session_state.setdefault(key, default)
 
 # keep sidebar choices when moving between pages
 st.session_state.lang = st.session_state.lang
 st.session_state.voice = st.session_state.voice
-for _k in PROFILE_KEYS:
+for _k in PROFILE_KEYS + ['sl_wake', 'sl_hours', 'sl_zone']:
     if _k in st.session_state:
         st.session_state[_k] = st.session_state[_k]
 
@@ -2172,8 +2311,8 @@ st.caption("MindWell is an AI, not a licensed psychologist. Scores are estimates
 
 crisis_slot = st.empty()  # fixed position, so tabs do not reset
 
-chat_tab, score_tab, body_tab, test_tab, report_tab, progress_tab, learn_tab, calm_tab = st.tabs(
-    ["💬 Talk", "📊 Scorecard", "🧬 Body & brain", "📝 Self-tests", "🩺 Check-up & report", "📈 My progress", "📚 Learn", "🫁 Calm corner"])
+chat_tab, score_tab, body_tab, test_tab, report_tab, sleep_tab, progress_tab, learn_tab, calm_tab = st.tabs(
+    ["💬 Talk", "📊 Scorecard", "🧬 Body & brain", "📝 Self-tests", "🩺 Check-up & report", "🌙 Sleep", "📈 My progress", "📚 Learn", "🫁 Calm corner"])
 
 with chat_tab:
     left, right = st.columns([2.3, 1])
@@ -2360,6 +2499,65 @@ with report_tab:
             st.rerun()
     else:
         show_analysis()
+
+with sleep_tab:
+    ss = st.session_state
+    st.subheader("🌙 Sleep schedule and bedtime reminder")
+    st.caption("MindWell builds a daily plan from what you shared, then reminds you when it is time to wind down.")
+    c1, c2, c3 = st.columns(3)
+    wake_t = c1.time_input("I wake up at", key="sl_wake", step=900)
+    hours = c2.slider("Sleep I want (hours)", 5.0, 10.0, step=0.5, key="sl_hours")
+    zone = c3.selectbox("Time zone", TIMEZONES, key="sl_zone")
+    tm = sleep_times(wake_t, hours)
+    k = st.columns(3)
+    k[0].metric("Wind down", tm["wind"])
+    k[1].metric("Bedtime", tm["bed"])
+    k[2].metric("Wake up", tm["wake"])
+    if sum(1 for m in ss.messages if m["role"] == "user") < 2:
+        st.info("Talk to MindWell for a few messages first, so the schedule fits your real problems. "
+                "You can still make a basic one now.")
+    if st.button("✨ Make my personalised schedule", key="mk_sched", width="stretch"):
+        d_now = build_report_data()
+        with st.spinner("Building your schedule..."):
+            try:
+                ss.schedule, ss.schedule_note = ai_schedule(d_now, tm, choice), ""
+            except RuntimeError as err:
+                print(err)
+                ss.schedule = basic_schedule(d_now, tm)
+                ss.schedule_note = "Made with MindWell's built-in rules because the AI was unavailable. " + explain(err)
+        ss.schedule_times = dict(tm)
+    sched = ss.get("schedule")
+    if sched:
+        if ss.get("schedule_note"):
+            st.warning(ss.schedule_note)
+        if ss.get("schedule_times") != tm:
+            st.caption("You changed the times. Press the button again to rebuild the plan.")
+        st.write(sched["summary"])
+        for it in sched["items"]:
+            key_time = it["time"] in (tm["wind"], tm["bed"])
+            st.markdown(f"**{it['time']}**  ·  {'🌙 ' if key_time else ''}**{it['title']}**  \n{it['why']}")
+        st.markdown("**Good to remember**\n" + "\n".join(f"- {x}" for x in sched["tips"]))
+        st.download_button("📅 Add bedtime alarms to my phone calendar", schedule_ics(tm, sched["items"]),
+                           "MindWell_sleep.ics", "text/calendar", key="dl_ics",
+                           help="Opens in Google, Apple or Outlook Calendar and repeats every day.")
+        st.markdown("#### 📧 Email me a reminder")
+        u = ss.get("user")
+        if not u:
+            st.info("Log in to get a daily email at your wind-down time. The calendar alarm above works for everyone.")
+        elif not mail_ready():
+            st.info("Email reminders are not switched on for this server yet. Use the calendar alarm above.")
+        else:
+            cur = get_reminder(u["id"]) if "sl_email_loaded" not in ss else {}
+            if cur:
+                ss.sl_email, ss.sl_email_loaded = bool(cur.get("remind_on")), True
+            want = st.checkbox(f"Email me every day at {tm['wind']} ({zone})", key="sl_email")
+            if st.button("Save reminder", key="save_rem"):
+                first = [x for x in sched["items"] if x["time"] in (tm["wind"], tm["bed"])]
+                msg = " ".join(f"{x['title']}: {x['why']}" for x in first)
+                set_reminder(u["id"], want, tm["wind"], zone, msg)
+                st.success(f"Reminder saved for {tm['wind']} every day." if want else "Email reminder turned off.")
+            if not PG:
+                st.caption("Note: daily emails need the online database to be set up by the admin.")
 
 with progress_tab:
     ss = st.session_state
