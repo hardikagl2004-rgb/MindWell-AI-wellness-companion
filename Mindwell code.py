@@ -6,12 +6,17 @@ Key     : never write it in this file. Use Secrets online, or .streamlit/secrets
 Run     : streamlit run app.py
 """
 
+import hashlib
+import hmac
 import html
 import json
 import math
 import os
 import re
+import secrets
+import sqlite3
 import time
+from contextlib import closing
 from datetime import datetime
 
 import altair as alt
@@ -256,6 +261,7 @@ How to respond:
   ask them to contact Tele-MANAS (14416, India) or emergency services (112) now,
   and to reach a trusted person. Never describe methods.
 - {language_rule}
+- {memory}
 
 Return only JSON with these keys:
 reply (string), transcript (the user's latest message as text; transcribe it if audio),
@@ -376,7 +382,7 @@ def ask_ai(history, text, audio, language):
     last_error = None
     for model in dict.fromkeys(models):
         config = types.GenerateContentConfig(
-            system_instruction=SYSTEM_PROMPT.format(language_rule=rule),
+            system_instruction=SYSTEM_PROMPT.format(language_rule=rule, memory=memory_text()),
             response_mime_type="application/json",
             thinking_config=(types.ThinkingConfig(thinking_level=levels[model])
                              if model in levels else None),
@@ -686,7 +692,7 @@ def build_report_data():
         "avg": {k: round(sum(x[k] for x in an) / len(an)) for k, *_ in SCORES} if an else {},
         "peak_stress": max(x["stress"] for x in an) if an else None,
         "risk": risk, "tests": ss.tests, "body": b, "est": estimate_body(b, latest),
-        "said": [u[:220] for u in users[-8:]], "suggestions": sugg[:8],
+        "said": [u[:220] for u in users[-8:]], "suggestions": sugg[:8], "checkup": ss.get("checkup_result"),
     }
 
 
@@ -713,6 +719,10 @@ def basic_narrative(d):
     else:
         n["overview"] = "You have not chatted yet, so this report uses only the body and habit details you entered."
         n["emotional"] = "Talk to MindWell to add your emotional state and trends to this report."
+    if d.get("checkup"):
+        cu = d["checkup"]
+        n["overview"] += (f" Your 5-question check-up scored {cu['score']} out of {cu['max']} "
+                          f"({cu['level'].lower()}); lower is better.")
     if d["risk"] == "high":
         n["emotional"] += " Some words you used suggested serious distress, so please read the last section carefully."
     lvl = level_of("cortisol", c["cortisol"])[0].lower()
@@ -790,6 +800,7 @@ def ai_narrative(d):
     facts = {k: d[k] for k in ("age", "messages", "wellness", "first_wellness", "avg", "peak_stress", "risk",
                               "said", "suggestions")}
     facts["latest"] = d["latest"]
+    facts["five_question_checkup"] = d["checkup"]
     facts["tests"] = {k: {"score": v["score"], "level": v["level"]} for k, v in d["tests"].items()}
     facts["body_inputs"] = d["body"]
     facts["estimated_body"] = {"chemicals_0_100": d["est"]["c"], "body_stress_index": d["est"]["bsi"],
@@ -913,6 +924,11 @@ not a diagnosis or a laboratory result.</p>"""]
                  f"<tr><th>Time with people</th><td>{b['social']} / 5</td></tr>"
                  f"<tr><th>Pulse</th><td>{e(est['pulse_note'])}</td></tr></table>"
                  f"<ul style='list-style:none;padding-left:4px'>{hab}</ul><p>{e(n['lifestyle'])}</p>")
+    cu = d.get("checkup")
+    if cu:
+        qa = "".join(f"<tr><td>{e(x['q'])}</td><td>{e(x['a'])}</td></tr>" for x in cu["qa"])
+        parts.append(f"<h2>Your 5-question check-up</h2><p><b>{cu['score']}/{cu['max']}: {e(cu['level'])}</b> "
+                     f"(0 is best, {cu['max']} is most strain)</p><table><tr><th>Question</th><th>Your answer</th></tr>{qa}</table>")
     parts.append("<h2>6. What you shared</h2>")
     parts.append("".join(f"<blockquote>{e(s)}</blockquote>" for s in d["said"]) or "<p>No messages yet.</p>")
     parts.append("<h2>7. Detailed analysis</h2><p><b>Patterns noticed</b></p>" + ul(n["patterns"]) +
@@ -1018,6 +1034,12 @@ def report_pdf(d, n):
             ["Time with people", f"{b['social']} / 5"], ["Pulse", P(est["pulse_note"], small)],
             ["Habits done", P(", ".join(T(lab.split(" ", 1)[1]) for k, lab in HABITS if k in b["habits"]) or "None", small)]]
     story += [table(rows, [40 * mm, 135 * mm], head=False), Spacer(1, 4), P(n["lifestyle"])]
+    cu = d.get("checkup")
+    if cu:
+        story.append(Paragraph("Your 5-question check-up", h2))
+        story.append(P(f"Score {cu['score']}/{cu['max']}: {cu['level']} (0 is best)"))
+        story.append(table([["Question", "Your answer"]] + [[P(x["q"], small), P(x["a"], small)] for x in cu["qa"]],
+                           [95 * mm, 80 * mm]))
     story.append(Paragraph("6. What you shared", h2))
     story += [P('"' + q + '"', small) if q.encode("latin-1", "ignore").strip()
               else P("[message in another language: see the HTML report]", small) for q in d["said"]] \
@@ -1266,7 +1288,7 @@ def intro_page():
                 "{display:none}</style>", unsafe_allow_html=True)
     st.iframe(INTRO_HERO, height=590)
     _, mid, _ = st.columns([1, 1, 1])
-    mid.button("🚀 Enter MindWell", on_click=go, args=("app",), width="stretch", key="enter_top")
+    mid.button("🚀 Enter MindWell", on_click=enter_app, width="stretch", key="enter_top")
     langs = len(LANGUAGES) - 2
     stats = "".join(f'<div class="stat"><b>{v}</b><span>{t}</span></div>' for v, t in [
         (str(langs), "languages in the menu"), ("24x7", "Tele-MANAS 14416 shown when needed"),
@@ -1294,14 +1316,450 @@ def intro_page():
                   for q, a in FAQ)
     st.html(INTRO_REST.replace("__STEPS__", steps).replace("__READS__", reads).replace("__FAQ__", faq))
     _, mid, _ = st.columns([1, 1, 1])
-    mid.button("✨ Start talking", on_click=go, args=("app",), width="stretch", key="enter_bottom")
+    mid.button("✨ Start talking", on_click=enter_app, width="stretch", key="enter_bottom")
     st.caption("MindWell is an AI, not a licensed psychologist. In danger or thinking of harming "
                "yourself? Call Tele-MANAS 14416 or emergency 112 (India).")
 
 
+# ───────────────────────── Accounts, history and check-up ─────────────────────────
+DB_PATH = get_secret("DB_PATH") or "mindwell.db"
+LEVELS = [(3, "Low concern"), (7, "Mild strain"), (11, "Moderate strain"), (15, "High strain")]
+
+FALLBACK_QS = [
+    {"q": "How has your sleep been over the last week?",
+     "options": ["Good and regular", "Sometimes disturbed", "Often poor", "Barely sleeping"]},
+    {"q": "How hard has it been to enjoy things you usually like?",
+     "options": ["Not hard at all", "A little hard", "Quite hard", "I cannot enjoy anything"]},
+    {"q": "How much do your worries feel out of your control?",
+     "options": ["Rarely", "Sometimes", "Often", "Almost always"]},
+    {"q": "How are your energy and appetite?",
+     "options": ["Normal", "Slightly off", "Clearly low or changed", "Very low"]},
+    {"q": "Is there someone you can talk to about how you feel?",
+     "options": ["Yes, easily", "Yes, a little", "Not really", "No one"]},
+]
+
+STEP_CSS = "<style>.step{display:flex;gap:10px;flex-wrap:wrap;margin:4px 0 16px}.step span{padding:7px 16px;border-radius:999px;border:1px solid var(--line);background:var(--glass);color:#d6ccff}.step span.on{background:linear-gradient(90deg,var(--violet),var(--pink));color:#fff;font-weight:700;border-color:transparent}</style>"
+
+AUTH_CSS = """<style>
+section[data-testid='stSidebar'],[data-testid='stSidebarCollapsedControl'],[data-testid='stExpandSidebarButton']{display:none}
+.authhead{text-align:center;margin:6px 0 14px}
+.authhead h1{font-size:2.2rem;margin:0;color:#fff}
+.authhead p{color:#d6ccff;margin:6px 0 0}
+.note{background:rgba(255,216,77,.12);border:1px solid rgba(255,216,77,.4);border-radius:14px;padding:10px 14px;
+      color:#ffeaa7;font-size:.9rem;margin:8px 0}
+</style>"""
+
+
+# ---------- storage (SQLite) ----------
+def _db():
+    con = sqlite3.connect(DB_PATH, timeout=10)
+    con.row_factory = sqlite3.Row
+    con.executescript("""
+        create table if not exists users(id integer primary key autoincrement, username text unique not null,
+            name text, pw_hash text not null, pw_salt text not null, rec_hash text, rec_salt text, age integer,
+            lang text, created text, failed integer default 0, locked_until real default 0);
+        create table if not exists sessions(id integer primary key autoincrement, user_id integer not null,
+            created text, wellness integer, state text, risk text, checkup_score integer, data text);""")
+    return con
+
+
+def _hash(text, salt_hex):
+    return hashlib.pbkdf2_hmac("sha256", text.encode(), bytes.fromhex(salt_hex), 200_000).hex()
+
+
+def _new_code():
+    raw = secrets.token_hex(8).upper()
+    return "-".join(raw[i:i + 4] for i in range(0, 16, 4))
+
+
+def _norm_code(code):
+    return re.sub(r"[^0-9A-F]", "", str(code).upper())
+
+
+def _user_dict(row):
+    return {"id": row["id"], "username": row["username"], "name": row["name"], "age": row["age"]}
+
+
+def _fail(con, row):
+    failed = (row["failed"] or 0) + 1
+    if failed >= 5:
+        con.execute("update users set failed=0, locked_until=? where id=?", (time.time() + 300, row["id"]))
+    else:
+        con.execute("update users set failed=? where id=?", (failed, row["id"]))
+
+
+def _locked(row):
+    wait = (row["locked_until"] or 0) - time.time()
+    return f"Too many wrong attempts. Try again in {int(wait // 60) + 1} minute(s)." if wait > 0 else ""
+
+
+def create_user(username, name, password, age, lang):
+    """Returns (user, recovery_code) or (None, error text)."""
+    uname = username.strip().lower()
+    if not re.fullmatch(r"[a-z0-9._@-]{3,40}", uname):
+        return None, "Username needs 3 to 40 letters, numbers or . _ @ -"
+    if len(password) < 8:
+        return None, "Password needs at least 8 characters."
+    salt, rsalt, code = secrets.token_hex(16), secrets.token_hex(16), _new_code()
+    shown = name.strip() or uname
+    try:
+        with closing(_db()) as con, con:
+            cur = con.execute(
+                "insert into users(username,name,pw_hash,pw_salt,rec_hash,rec_salt,age,lang,created) "
+                "values(?,?,?,?,?,?,?,?,?)",
+                (uname, shown, _hash(password, salt), salt, _hash(_norm_code(code), rsalt), rsalt, age, lang,
+                 datetime.now().isoformat(timespec="seconds")))
+            uid = cur.lastrowid
+    except sqlite3.IntegrityError:
+        return None, "That username is already taken."
+    return {"id": uid, "username": uname, "name": shown, "age": age}, code
+
+
+def login_user(username, password):
+    """Returns (user, "") or (None, error text)."""
+    with closing(_db()) as con, con:
+        row = con.execute("select * from users where username=?", (username.strip().lower(),)).fetchone()
+        if row is None:
+            _hash(password, "00" * 16)  # same work as a real check
+            return None, "Wrong username or password."
+        if _locked(row):
+            return None, _locked(row)
+        if hmac.compare_digest(_hash(password, row["pw_salt"]), row["pw_hash"]):
+            con.execute("update users set failed=0 where id=?", (row["id"],))
+            return _user_dict(row), ""
+        _fail(con, row)
+    return None, "Wrong username or password."
+
+
+def reset_password(username, code, new_password):
+    """Returns (new_recovery_code, "") or (None, error text)."""
+    if len(new_password) < 8:
+        return None, "New password needs at least 8 characters."
+    with closing(_db()) as con, con:
+        row = con.execute("select * from users where username=?", (username.strip().lower(),)).fetchone()
+        if row is None or not row["rec_hash"]:
+            _hash(code, "00" * 16)
+            return None, "Username or recovery code is wrong."
+        if _locked(row):
+            return None, _locked(row)
+        if not hmac.compare_digest(_hash(_norm_code(code), row["rec_salt"]), row["rec_hash"]):
+            _fail(con, row)
+            return None, "Username or recovery code is wrong."
+        salt, rsalt, fresh = secrets.token_hex(16), secrets.token_hex(16), _new_code()
+        con.execute("update users set pw_hash=?, pw_salt=?, rec_hash=?, rec_salt=?, failed=0 where id=?",
+                    (_hash(new_password, salt), salt, _hash(_norm_code(fresh), rsalt), rsalt, row["id"]))
+    return fresh, ""
+
+
+def save_session(uid, data, sid=None):
+    fields = (data.get("wellness"), data.get("state"), data.get("risk"), data.get("checkup_score"),
+              json.dumps(data, ensure_ascii=False, default=str))
+    with closing(_db()) as con, con:
+        if sid:
+            cur = con.execute("update sessions set wellness=?, state=?, risk=?, checkup_score=?, data=? "
+                              "where id=? and user_id=?", fields + (sid, uid))
+            if cur.rowcount:
+                return sid
+        return con.execute("insert into sessions(user_id,created,wellness,state,risk,checkup_score,data) "
+                           "values(?,?,?,?,?,?,?)",
+                           (uid, datetime.now().isoformat(timespec="seconds")) + fields).lastrowid
+
+
+def list_sessions(uid):
+    with closing(_db()) as con:
+        rows = con.execute("select * from sessions where user_id=? order by id", (uid,)).fetchall()
+    out = []
+    for r in rows:
+        try:
+            data = json.loads(r["data"])
+        except ValueError:
+            data = {}
+        out.append({"id": r["id"], "created": r["created"], "wellness": r["wellness"], "state": r["state"],
+                    "risk": r["risk"], "checkup_score": r["checkup_score"], "data": data})
+    return out
+
+
+def delete_user(uid):
+    with closing(_db()) as con, con:
+        con.execute("delete from sessions where user_id=?", (uid,))
+        con.execute("delete from users where id=?", (uid,))
+
+
+# ---------- session helpers ----------
+def refresh_history():
+    u = st.session_state.get("user")
+    try:
+        st.session_state.history = list_sessions(u["id"]) if u else []
+    except Exception as err:
+        print("history failed:", err)
+        st.session_state.history = []
+
+
+def start_user(user):
+    ss = st.session_state
+    ss.user, ss.guest = user, False
+    ss.p_name = user["name"]
+    refresh_history()
+
+
+def memory_text():
+    ss = st.session_state
+    u = ss.get("user")
+    if not u:
+        return "No saved history for this person."
+    parts = [f"The person's name is {u['name']}; use it only now and then."]
+    for r in ss.get("history", [])[-3:]:
+        parts.append(f"On {r['created'][:10]} they seemed \"{r['state']}\" (wellness {r['wellness']}, risk {r['risk']}).")
+    if len(parts) > 1:
+        parts.append("Mention earlier check-ins only if it helps, and gently.")
+    return " ".join(parts)
+
+
+def enter_app():
+    ss = st.session_state
+    ss.page = "app" if (ss.get("user") or ss.get("guest")) else "auth"
+
+
+def logout():
+    ss = st.session_state
+    ss.clear()
+    ss.page = "intro"
+
+
+def save_current_session():
+    ss = st.session_state
+    u = ss.get("user")
+    if not u or not ss.analysis:
+        return False
+    d = build_report_data()
+    cu = d["checkup"]
+    data = {"generated": d["generated"], "wellness": d["wellness"], "state": d["latest"]["state"],
+            "risk": d["risk"], "scores": {k: d["latest"][k] for k, *_ in SCORES},
+            "tests": {k: {"score": v["score"], "level": v["level"]} for k, v in d["tests"].items()},
+            "chemicals": d["est"]["c"], "bsi": d["est"]["bsi"], "checkup": cu,
+            "checkup_score": cu["score"] if cu else None, "narrative": ss.get("narrative"),
+            "messages": d["messages"]}
+    try:
+        ss.saved_id = save_session(u["id"], data, ss.get("saved_id"))
+        refresh_history()
+        return True
+    except Exception as err:
+        print("save failed:", err)
+        return False
+
+
+# ---------- check-up: 5 questions, then analysis ----------
+def ai_questions(language):
+    key = get_secret("GEMINI_API_KEY")
+    if genai is None:
+        raise RuntimeError("The google-genai package is not installed.")
+    if not key:
+        raise RuntimeError("GEMINI_API_KEY is not set on the server.")
+    d = build_report_data()
+    facts = {"what_they_said": d["said"], "latest_estimate": d["latest"],
+             "tests": {k: v["level"] for k, v in d["tests"].items()},
+             "sleep_hours": d["body"]["sleep"], "habits_done": d["body"]["habits"]}
+    lang = ("the language the person used in the chat" if language == "Auto detect" else language)
+    system = ("You are MindWell, a caring AI wellness companion (not a doctor). From the chat summary, write EXACTLY 5 "
+              "short follow-up questions that fill the gaps in understanding this person's situation: pick the areas "
+              "(sleep, mood, worry, energy, concentration, relationships, daily functioning, coping) that matter most "
+              "for what they shared. Make each question specific, plain and non-judgemental. Do not ask about suicide "
+              "or self-harm. Each question has exactly 4 answer options ordered from healthiest (first) to most "
+              f"concerning (last). Write in {lang}. Return only JSON: "
+              '{"questions":[{"q":"...","options":["...","...","...","..."]}]}')
+    last = None
+    for model, level in (("gemini-3.5-flash-lite", "minimal"), ("gemini-3.8-flash", "low")):
+        try:
+            cfg = types.GenerateContentConfig(system_instruction=system, response_mime_type="application/json",
+                                              thinking_config=types.ThinkingConfig(thinking_level=level))
+            r = get_client(key, 30000).models.generate_content(
+                model=model, contents="Chat summary:\n" + json.dumps(facts, ensure_ascii=False, default=str), config=cfg)
+            qs = json.loads(r.text)["questions"]
+            clean = [{"q": str(x["q"]).strip(), "options": [str(o).strip() for o in x["options"]]} for x in qs]
+            if len(clean) != 5 or any(not c["q"] or len(c["options"]) != 4 or len(set(c["options"])) != 4 for c in clean):
+                raise ValueError("need exactly 5 questions with 4 different options")
+            return clean
+        except Exception as err:
+            last = err
+            print(model, "questions failed:", err)
+    raise RuntimeError(f"AI request failed: {last}")
+
+
+def checkup_level(score):
+    return next(label for limit, label in LEVELS if score <= limit)
+
+
+def run_analysis():
+    """Build the narrative from everything known, then save it to the account."""
+    ss = st.session_state
+    data_now = build_report_data()
+    with st.spinner("Analysing everything you shared..."):
+        try:
+            ss.narrative = ai_narrative(data_now)
+            ss.narrative_note = ""
+        except RuntimeError as err:
+            print(err)
+            ss.narrative = basic_narrative(data_now)
+            ss.narrative_note = ("Written with MindWell's built-in rules because the AI was unavailable. "
+                                 + explain(err))
+    save_current_session()
+
+
+def stepper(stage):
+    labels = ["1 Talk", "2 Five questions", "3 Your analysis"]
+    st.markdown(STEP_CSS, unsafe_allow_html=True)
+    st.markdown('<div class="step">' + "".join(
+        f'<span class="{"on" if i + 1 == stage else ""}">{t}</span>' for i, t in enumerate(labels)) + "</div>",
+        unsafe_allow_html=True)
+
+
+def show_analysis():
+    ss = st.session_state
+    d = build_report_data()
+    n = ss.narrative
+    cu = d["checkup"]
+    w = d["wellness"]
+    cols = st.columns(4)
+    with cols[0]:
+        card("Wellness", f"{w}/100" if w is not None else "n/a", "#2ef2d0" if (w or 0) >= 60 else "#ff9f45", w)
+    with cols[1]:
+        card("You seem", d["latest"]["state"] if d["latest"] else "n/a", "#7b5cff")
+    with cols[2]:
+        card("Check-up", f"{cu['score']}/{cu['max']} · {cu['level']}" if cu else "Skipped", "#ff4d9d",
+             round(cu["score"] / cu["max"] * 100) if cu else None)
+    with cols[3]:
+        card("Body stress index", f"{d['est']['bsi']}/100", "#ff9f45", d["est"]["bsi"])
+    if ss.get("narrative_note"):
+        st.warning(ss.narrative_note)
+    st.markdown("### Overview")
+    st.write(n["overview"])
+    st.write(n["emotional"])
+    st.write(n["body"])
+    if cu:
+        with st.expander("Your 5 answers"):
+            for x in cu["qa"]:
+                st.markdown(f"**{x['q']}**  \n{x['a']}")
+    a, b = st.columns(2)
+    with a:
+        st.markdown("### What is going well")
+        st.markdown("\n".join(f"- {t}" for t in n["strengths"]))
+        st.markdown("### Patterns noticed")
+        st.markdown("\n".join(f"- {t}" for t in n["patterns"]))
+    with b:
+        st.markdown("### Areas to watch")
+        st.markdown("\n".join(f"- {t}" for t in n["concerns"]))
+        st.markdown("### Your plan this week")
+        st.markdown("\n".join(f"- {t}" for t in n["plan_short"]))
+    st.markdown("### Next few months")
+    st.markdown("\n".join(f"- {t}" for t in n["plan_long"]))
+    (st.error if d["risk"] == "high" else st.info)(n["seek_help"] + "  \nTele-MANAS **14416** · Emergency **112**")
+    page_html = report_html(d, n)
+    c1, c2, c3, _ = st.columns([1, 1, 1, 1.5])
+    try:
+        c1.download_button("⬇️ Download PDF", report_pdf(d, n), "MindWell_report.pdf", "application/pdf", key="dl_pdf")
+    except ImportError:
+        c1.info("For PDF, run: pip install reportlab")
+    c2.download_button("⬇️ Download HTML", page_html, "MindWell_report.html", "text/html", key="dl_html")
+    if c3.button("🔄 Refresh analysis", key="refresh"):
+        run_analysis()
+        st.rerun()
+    if ss.get("user"):
+        st.caption("✅ Saved to your account. See your history in the My progress tab.")
+    else:
+        st.caption("Guest mode: this analysis is not saved. Log in or sign up from the sidebar to keep it.")
+    with st.expander("📄 Open the full report"):
+        st.iframe(page_html, height=900)
+    if st.button("🔁 Start a new check-up", key="retake"):
+        for k in ("checkup", "checkup_result", "narrative", "narrative_note", "saved_id"):
+            ss.pop(k, None)
+        st.rerun()
+
+
+# ---------- login, sign up and guest page ----------
+def finish_auth():
+    st.session_state.show_recovery = None
+    st.session_state.page = "app"
+
+
+def auth_page():
+    ss = st.session_state
+    st.markdown(AUTH_CSS, unsafe_allow_html=True)
+    _, mid, _ = st.columns([1, 1.7, 1])
+    with mid:
+        if ss.get("show_recovery"):
+            st.markdown('<div class="authhead"><h1>🎉 Account ready</h1></div>', unsafe_allow_html=True)
+            st.markdown("**Your recovery code** (use it if you forget your password):")
+            st.code(ss.show_recovery, language=None)
+            st.markdown('<div class="note">Save this code somewhere safe now. It is shown only once, and MindWell '
+                        'cannot send it again because there is no email on file.</div>', unsafe_allow_html=True)
+            st.button("I saved it. Continue", on_click=finish_auth, key="rc_ok", width="stretch")
+            return
+        st.button("← Back", on_click=go, args=("intro",), key="auth_back")
+        st.markdown('<div class="authhead"><h1>Welcome to MindWell</h1><p>Sign in to keep your progress and get '
+                    'a more personal experience.</p></div>', unsafe_allow_html=True)
+        t_login, t_sign, t_guest = st.tabs(["🔑 Log in", "✨ Sign up", "👤 Guest"])
+        with t_login:
+            with st.form("login"):
+                u = st.text_input("Username")
+                p = st.text_input("Password", type="password")
+                go_login = st.form_submit_button("Log in", width="stretch")
+            if go_login:
+                user, err = login_user(u, p)
+                if user:
+                    start_user(user)
+                    ss.page = "app"
+                    st.rerun()
+                st.error(err)
+            with st.expander("Forgot password?"):
+                with st.form("reset"):
+                    ru = st.text_input("Username", key="ru")
+                    rc = st.text_input("Recovery code", key="rc", placeholder="ABCD-1234-EF56-7890")
+                    rp = st.text_input("New password", type="password", key="rp")
+                    go_reset = st.form_submit_button("Reset password")
+                if go_reset:
+                    fresh, err = reset_password(ru, rc, rp)
+                    if fresh:
+                        st.success("Password changed. Save your NEW recovery code, then log in.")
+                        st.code(fresh, language=None)
+                    else:
+                        st.error(err)
+        with t_sign:
+            with st.form("signup"):
+                name = st.text_input("Your name")
+                uname = st.text_input("Choose a username", help="3 to 40 letters, numbers or . _ @ -")
+                pw = st.text_input("Password (8 or more characters)", type="password")
+                pw2 = st.text_input("Confirm password", type="password")
+                age = st.number_input("Age (optional)", 5, 100, value=None)
+                ok1 = st.checkbox("I am 18 or older, or I have a parent or guardian's permission.")
+                ok2 = st.checkbox("I understand MindWell is an AI wellness tool, not a doctor, and that a summary of "
+                                  "each check-up (not my chat text) is saved to my account.")
+                go_sign = st.form_submit_button("Create my account", width="stretch")
+            if go_sign:
+                if not (name.strip() and uname.strip() and pw):
+                    st.error("Please fill in your name, username and password.")
+                elif pw != pw2:
+                    st.error("The two passwords do not match.")
+                elif not (ok1 and ok2):
+                    st.error("Please tick both boxes to continue.")
+                else:
+                    user, code = create_user(uname, name, pw, int(age) if age else None, ss.get("lang", "Auto detect"))
+                    if user:
+                        start_user(user)
+                        ss.show_recovery = code
+                        st.rerun()
+                    st.error(code)
+            st.caption("Passwords are stored only as salted hashes. Please do not reuse an important password.")
+        with t_guest:
+            st.write("Try MindWell without an account. Nothing is saved once you close the page, and the progress "
+                     "tab stays locked.")
+            if st.button("Continue as guest", key="guest_go", width="stretch"):
+                ss.guest, ss.page = True, "app"
+                st.rerun()
+
+
 # ───────────────────────── State ─────────────────────────
 for key, default in {"messages": [], "analysis": [], "tests": {}, "crisis": False,
-                     "speak": None, "last_reply": None, "error": None, "audio_round": 0, "page": "intro", "lang": "Auto detect", "voice": False,
+                     "speak": None, "last_reply": None, "error": None, "audio_round": 0, "page": "intro", "user": None, "guest": False, "history": [], "lang": "Auto detect", "voice": False,
                      "p_sleep": 7.0, "p_water": 6, "p_exercise": 0, "p_caffeine": 1, "p_social": 2}.items():
     st.session_state.setdefault(key, default)
 
@@ -1315,11 +1773,24 @@ for _k in PROFILE_KEYS:
 if st.session_state.page == "intro":
     intro_page()
     st.stop()
+if st.session_state.page == "auth" or not (st.session_state.user or st.session_state.guest):
+    st.session_state.page = "auth"
+    auth_page()
+    st.stop()
 
 # ───────────────────────── Sidebar ─────────────────────────
 with st.sidebar:
     st.markdown("## 🔮 MindWell")
     st.button("🏠 Introduction", on_click=go, args=("intro",), width="stretch")
+    _u = st.session_state.user
+    if _u:
+        st.markdown(f"👤 **{html.escape(_u['name'])}**  \n<small>@{html.escape(_u['username'])}</small>", unsafe_allow_html=True)
+        if st.button("💾 Save this session", use_container_width=True, key="save_now"):
+            st.toast("Saved to your account." if save_current_session() else "Talk a little first, then save.")
+        st.button("🚪 Log out", on_click=logout, use_container_width=True, key="logout_btn")
+    else:
+        st.markdown("👤 Guest mode (nothing is saved)")
+        st.button("🔐 Log in / Sign up", on_click=go, args=("auth",), use_container_width=True, key="side_login")
     choice = st.selectbox("🌐 Language", list(LANGUAGES), key="lang")
     if choice == "Other (type below)":
         choice = st.text_input("Language name", placeholder="e.g. Konkani").strip() or "Auto detect"
@@ -1341,9 +1812,13 @@ with st.sidebar:
     st.markdown("Tele-MANAS: **14416** (free, 24x7)\n\nEmergency: **112**")
     if st.button("🗑️ Clear session", use_container_width=True):
         nonce = st.session_state.get("nonce", 0) + 1
+        keep = {k: st.session_state.get(k) for k in ("user", "guest", "history")}
         st.session_state.clear()
+        st.session_state.update(keep)
         st.session_state.nonce = nonce
         st.session_state.page = "app"
+        if keep["user"]:
+            st.session_state.p_name = keep["user"]["name"]
         st.rerun()
 
 # ───────────────────────── Main ─────────────────────────
@@ -1353,8 +1828,8 @@ st.caption("MindWell is an AI, not a licensed psychologist. Scores are estimates
 
 crisis_slot = st.empty()  # fixed position, so tabs do not reset
 
-chat_tab, score_tab, body_tab, test_tab, report_tab, learn_tab, calm_tab = st.tabs(
-    ["💬 Talk", "📊 Scorecard", "🧬 Body & brain", "📝 Self-tests", "📄 Report", "📚 Learn", "🫁 Calm corner"])
+chat_tab, score_tab, body_tab, test_tab, report_tab, progress_tab, learn_tab, calm_tab = st.tabs(
+    ["💬 Talk", "📊 Scorecard", "🧬 Body & brain", "📝 Self-tests", "🩺 Check-up & report", "📈 My progress", "📚 Learn", "🫁 Calm corner"])
 
 with chat_tab:
     left, right = st.columns([2.3, 1])
@@ -1363,7 +1838,9 @@ with chat_tab:
         with box:
             if not st.session_state.messages:
                 st.chat_message("assistant", avatar="🔮").markdown(
-                    "Hello, I'm here to listen. How are you feeling today?\n\n"
+                    (f"Welcome back, {st.session_state.user['name']}. " if st.session_state.user and st.session_state.history else
+                     f"Hello {st.session_state.user['name']}. " if st.session_state.user else "Hello. ") +
+                    "I'm here to listen. How are you feeling today?\n\n"
                     "नमस्ते · नमस्कार · வணக்கம்")
             for m in st.session_state.messages:
                 st.chat_message(m["role"], avatar="🔮" if m["role"] == "assistant" else "🙂") \
@@ -1489,37 +1966,102 @@ with body_tab:
                             f"{(meta['high'] if key == 'cortisol' else meta['low']) if need_fix else (meta['low'] if key == 'cortisol' else meta['high'])}")
 
 with report_tab:
-    st.subheader("Your detailed report")
-    st.caption("Built from your chats, scores, self-tests, body details and habits. For the fullest report, "
-               "chat first, take a self-test and fill in the Body & brain tab.")
-    has_report = "narrative" in st.session_state
-    if st.button("🔄 Refresh analysis" if has_report else "✨ Generate my report", key="gen"):
-        data_now = build_report_data()
-        with st.spinner("Analysing everything you shared..."):
-            try:
-                st.session_state.narrative = ai_narrative(data_now)
-                st.session_state.narrative_note = ""
-            except RuntimeError as err:
-                print(err)
-                st.session_state.narrative = basic_narrative(data_now)
-                st.session_state.narrative_note = ("Written with MindWell's built-in rules because the AI was "
-                                                   "unavailable. " + explain(err))
-        has_report = True
-    if has_report:
-        if st.session_state.get("narrative_note"):
-            st.warning(st.session_state.narrative_note)
-        data_now = build_report_data()
-        page_html = report_html(data_now, st.session_state.narrative)
-        d1, d2, _ = st.columns([1, 1, 2])
-        try:
-            d1.download_button("⬇️ Download PDF", report_pdf(data_now, st.session_state.narrative),
-                               "MindWell_report.pdf", "application/pdf", key="dl_pdf")
-        except ImportError:
-            d1.info("For PDF, run: pip install reportlab")
-        d2.download_button("⬇️ Download HTML", page_html, "MindWell_report.html", "text/html", key="dl_html")
-        st.iframe(page_html, height=900)
+    ss = st.session_state
+    cu_state = ss.get("checkup")
+    n_user_msgs = sum(1 for m in ss.messages if m["role"] == "user")
+    stage = 3 if ("narrative" in ss and cu_state and cu_state.get("done")) else 2 if (cu_state and cu_state.get("questions")) else 1
+    st.subheader("Check-up and your analysis")
+    stepper(stage)
+    if stage == 1:
+        st.write("After you have talked for a bit, MindWell asks you **5 short questions** about what you shared, "
+                 "then writes your full analysis.")
+        if n_user_msgs < 2:
+            st.info(f"Send at least 2 messages in the Talk tab first. You have sent {n_user_msgs}.")
+        if st.button("🩺 I'm ready: ask me 5 questions", key="start_cu", disabled=n_user_msgs < 2, width="stretch"):
+            with st.spinner("Preparing questions based on what you told me..."):
+                try:
+                    qs, note = ai_questions(choice), ""
+                except RuntimeError as err:
+                    print(err)
+                    qs, note = FALLBACK_QS, "Standard questions are shown because the AI was unavailable. " + explain(err)
+            ss.checkup = {"questions": qs, "note": note, "done": False}
+            st.rerun()
+        if st.button("Skip the questions and make my report", key="skip_cu"):
+            ss.checkup = {"done": True, "skipped": True}
+            ss.pop("checkup_result", None)
+            run_analysis()
+            st.rerun()
+    elif stage == 2:
+        if cu_state.get("note"):
+            st.warning(cu_state["note"])
+        st.write("Answer all 5. There are no right or wrong answers.")
+        with st.form(f"cu_form_{ss.get('nonce', 0)}"):
+            picks = [st.radio(f"{i}. {q['q']}", q["options"], index=None, key=f"cu{ss.get('nonce', 0)}_{i}")
+                     for i, q in enumerate(cu_state["questions"], 1)]
+            send = st.form_submit_button("Get my analysis", width="stretch")
+        if send:
+            if None in picks:
+                st.warning("Please answer all 5 questions.")
+            else:
+                idx = [q["options"].index(a) for q, a in zip(cu_state["questions"], picks)]
+                total = sum(idx)
+                ss.checkup_result = {"qa": [{"q": q["q"], "a": a, "idx": i} for q, a, i in
+                                            zip(cu_state["questions"], picks, idx)],
+                                     "score": total, "max": 15, "level": checkup_level(total)}
+                cu_state["done"] = True
+                run_analysis()
+                st.rerun()
+        if st.button("← Back", key="cu_back"):
+            ss.pop("checkup", None)
+            st.rerun()
     else:
-        st.info("Press the button to create your report.")
+        show_analysis()
+
+with progress_tab:
+    ss = st.session_state
+    u = ss.get("user")
+    if not u:
+        st.subheader("My progress")
+        st.info("Create a free account to save your check-ups and watch your wellness change over time. "
+                "Guests are not saved.")
+        st.button("🔐 Log in or sign up", on_click=go, args=("auth",), key="prog_login")
+    else:
+        rows = ss.get("history", [])
+        st.subheader(f"{u['name']}'s progress")
+        if not rows:
+            st.info("Nothing saved yet. Finish a check-up in the Check-up tab, or press Save this session in the sidebar.")
+        else:
+            df = pd.DataFrame([{"Session": i, "Date": r["created"][:16].replace("T", " "), "State": r["state"],
+                                "Wellness": r["wellness"], "Check-up": (checkup_level(r["checkup_score"])
+                                if r["checkup_score"] is not None else "n/a"), "Safety": r["risk"]}
+                               for i, r in enumerate(rows, 1)])
+            m1, m2, m3 = st.columns(3)
+            m1.metric("Sessions saved", len(df))
+            m2.metric("Latest wellness", df["Wellness"].iloc[-1],
+                      int(df["Wellness"].iloc[-1] - df["Wellness"].iloc[-2]) if len(df) > 1 else None)
+            m3.metric("Average wellness", round(df["Wellness"].mean()))
+            if len(df) > 1:
+                st.line_chart(df.set_index("Session")["Wellness"], color="#ff4d9d")
+            else:
+                st.caption("Save one more session to see your trend line.")
+            st.dataframe(df.drop(columns="Session"), hide_index=True, width="stretch")
+            for r in reversed(rows[-5:]):
+                nar = r["data"].get("narrative") or {}
+                with st.expander(f"{r['created'][:10]} · {r['state']} · wellness {r['wellness']}"):
+                    st.write(nar.get("overview", "No written analysis saved."))
+                    for t in (nar.get("plan_short") or []):
+                        st.markdown(f"- {t}")
+        st.markdown("### Your data")
+        st.caption("MindWell saves summaries (scores, answers, analysis), not your chat text.")
+        export = json.dumps({"user": {"name": u["name"], "username": u["username"]}, "sessions": rows},
+                            ensure_ascii=False, indent=2, default=str)
+        st.download_button("⬇️ Download all my data", export, "MindWell_my_data.json", "application/json", key="dl_data")
+        with st.expander("Delete my account"):
+            sure = st.checkbox("I understand this permanently deletes my account and every saved session.", key="del_ok")
+            if st.button("Delete my account now", disabled=not sure, key="del_go"):
+                delete_user(u["id"])
+                logout()
+                st.rerun()
 
 with learn_tab:
     st.subheader("Learn and get help")
