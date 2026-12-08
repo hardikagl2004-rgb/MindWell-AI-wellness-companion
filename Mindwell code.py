@@ -1970,14 +1970,22 @@ def auth_page():
         st.button("← Back", on_click=go, args=("intro",), key="auth_back")
         st.markdown('<div class="authhead"><h1>Welcome to MindWell</h1><p>Sign in to keep your progress and get '
                     'a more personal experience.</p></div>', unsafe_allow_html=True)
-        t_login, t_sign, t_guest, t_admin = st.tabs(["🔑 Log in", "✨ Sign up", "👤 Guest", "🛡️ Admin"])
+        t_login, t_sign, t_guest = st.tabs(["🔑 Log in", "✨ Sign up", "👤 Guest"])
         emailing = mail_ready()
         with t_login:
             with st.form("login"):
                 u = st.text_input("Email", key="li_email")
                 p = st.text_input("Password", type="password", key="li_pw")
                 go_login = st.form_submit_button("Log in", width="stretch")
-            if go_login:
+            admin_mail = (get_secret("ADMIN_EMAIL") or "").strip().lower()
+            if go_login and admin_mail and u.strip().lower() == admin_mail:
+                err = admin_login(u, p)  # the admin uses this same form
+                if err:
+                    st.error(err)
+                else:
+                    ss.admin = True
+                    st.rerun()
+            elif go_login:
                 try:
                     user, err = login_user(u, p)
                     if err == "UNVERIFIED":
@@ -2088,18 +2096,6 @@ def auth_page():
             if st.button("Continue as guest", key="guest_go", width="stretch"):
                 ss.guest, ss.page = True, "app"
                 st.rerun()
-        with t_admin:
-            with st.form("admin_form"):
-                ae = st.text_input("Admin email", key="ad_email")
-                ap = st.text_input("Admin password", type="password", key="ad_pw")
-                go_admin = st.form_submit_button("Open admin", width="stretch")
-            if go_admin:
-                err = admin_login(ae, ap)
-                if err:
-                    st.error(err)
-                else:
-                    ss.admin = True
-                    st.rerun()
 
 
 # ───────────────────────── State ─────────────────────────
