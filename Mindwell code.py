@@ -16,7 +16,6 @@ import re
 import secrets
 import sqlite3
 import time
-from contextlib import closing
 from datetime import datetime
 
 import altair as alt
@@ -1322,7 +1321,7 @@ def intro_page():
 
 
 # ───────────────────────── Accounts, history and check-up ─────────────────────────
-DB_PATH = get_secret("DB_PATH") or "mindwell.db"
+DB_PATH = get_secret("DB_PATH") or "mindwell.db"  # used when DATABASE_URL is not set
 LEVELS = [(3, "Low concern"), (7, "Mild strain"), (11, "Moderate strain"), (15, "High strain")]
 
 FALLBACK_QS = [
@@ -1350,17 +1349,70 @@ section[data-testid='stSidebar'],[data-testid='stSidebarCollapsedControl'],[data
 </style>"""
 
 
-# ---------- storage (SQLite) ----------
-def _db():
-    con = sqlite3.connect(DB_PATH, timeout=10)
-    con.row_factory = sqlite3.Row
-    con.executescript("""
-        create table if not exists users(id integer primary key autoincrement, username text unique not null,
-            name text, pw_hash text not null, pw_salt text not null, rec_hash text, rec_salt text, age integer,
-            lang text, created text, failed integer default 0, locked_until real default 0);
-        create table if not exists sessions(id integer primary key autoincrement, user_id integer not null,
-            created text, wellness integer, state text, risk text, checkup_score integer, data text);""")
-    return con
+# ---------- storage (Postgres online, SQLite on your computer) ----------
+DATABASE_URL = get_secret("DATABASE_URL")
+PG = bool(DATABASE_URL)
+EMAIL_RE = r"[^@\s]{1,64}@[^@\s]+\.[^@\s]{2,}"
+
+
+def _connect():
+    if PG:
+        try:
+            import psycopg2
+        except ImportError:
+            raise RuntimeError("psycopg2-binary is not installed. Add it to requirements.txt.")
+        return psycopg2.connect(DATABASE_URL, connect_timeout=10)
+    return sqlite3.connect(DB_PATH, timeout=10)
+
+
+def _run(sql, params=(), fetch=None):
+    """fetch: None gives the row count, 'one' a dict, 'all' a list of dicts, 'id' the new row id."""
+    if PG:
+        sql = sql.replace("?", "%s")
+        if fetch == "id":
+            sql += " returning id"
+    con = _connect()
+    try:
+        cur = con.cursor()
+        cur.execute(sql, params)
+        cols = [c[0] for c in cur.description] if cur.description else []
+        if fetch == "one":
+            r = cur.fetchone()
+            out = dict(zip(cols, r)) if r else None
+        elif fetch == "all":
+            out = [dict(zip(cols, r)) for r in cur.fetchall()]
+        elif fetch == "id":
+            out = cur.fetchone()[0] if PG else cur.lastrowid
+        else:
+            out = cur.rowcount
+        con.commit()
+        return out
+    finally:
+        con.close()
+
+
+@st.cache_resource
+def init_db():
+    idt = "serial primary key" if PG else "integer primary key autoincrement"
+    real = "double precision" if PG else "real"
+    _run(f"create table if not exists users(id {idt}, username text unique not null, name text, pw_hash text not null, "
+         f"pw_salt text not null, rec_hash text, rec_salt text, age integer, lang text, created text, "
+         f"failed integer default 0, locked_until {real} default 0, verified integer default 1, code_hash text, "
+         f"code_salt text, code_expires {real} default 0, code_purpose text)")
+    _run(f"create table if not exists sessions(id {idt}, user_id integer not null, created text, wellness integer, "
+         "state text, risk text, checkup_score integer, data text)")
+    for col in ("verified integer default 1", "code_hash text", "code_salt text",
+                f"code_expires {real} default 0", "code_purpose text"):
+        try:
+            _run(f"alter table users add column {col}")  # for databases made by an older version
+        except Exception:
+            pass
+    return True
+
+
+def run(sql, params=(), fetch=None):
+    init_db()
+    return _run(sql, params, fetch)
 
 
 def _hash(text, salt_hex):
@@ -1380,12 +1432,12 @@ def _user_dict(row):
     return {"id": row["id"], "username": row["username"], "name": row["name"], "age": row["age"]}
 
 
-def _fail(con, row):
+def _fail(row):
     failed = (row["failed"] or 0) + 1
     if failed >= 5:
-        con.execute("update users set failed=0, locked_until=? where id=?", (time.time() + 300, row["id"]))
+        run("update users set failed=0, locked_until=? where id=?", (time.time() + 300, row["id"]))
     else:
-        con.execute("update users set failed=? where id=?", (failed, row["id"]))
+        run("update users set failed=? where id=?", (failed, row["id"]))
 
 
 def _locked(row):
@@ -1393,96 +1445,287 @@ def _locked(row):
     return f"Too many wrong attempts. Try again in {int(wait // 60) + 1} minute(s)." if wait > 0 else ""
 
 
-def create_user(username, name, password, age, lang):
-    """Returns (user, recovery_code) or (None, error text)."""
-    uname = username.strip().lower()
-    if not re.fullmatch(r"[a-z0-9._@-]{3,40}", uname):
-        return None, "Username needs 3 to 40 letters, numbers or . _ @ -"
+def _get_user(email):
+    return run("select * from users where username=?", (email.strip().lower(),), "one")
+
+
+# ---------- email ----------
+def mail_ready():
+    return bool(get_secret("SMTP_USER") and get_secret("SMTP_PASSWORD"))
+
+
+def send_mail(to, subject, text):
+    import smtplib
+    from email.message import EmailMessage
+    user, pw = get_secret("SMTP_USER"), (get_secret("SMTP_PASSWORD") or "").replace(" ", "")
+    msg = EmailMessage()
+    msg["From"] = f"MindWell <{get_secret('SMTP_FROM') or user}>"
+    msg["To"], msg["Subject"] = to, subject
+    msg.set_content(text)
+    with smtplib.SMTP_SSL(get_secret("SMTP_HOST") or "smtp.gmail.com", 465, timeout=20) as s:
+        s.login(user, pw)
+        s.send_message(msg)
+
+
+def send_code(email, purpose):
+    """Email a 6-digit code (15 minutes). Returns an error text, or '' when sent or when no such account."""
+    ss = st.session_state
+    if time.time() - ss.get("last_mail", 0) < 30:
+        return "Please wait 30 seconds before asking for another code."
+    ss.last_mail = time.time()
+    uname = email.strip().lower()
+    code, salt = f"{secrets.randbelow(10 ** 6):06d}", secrets.token_hex(16)
+    n = run("update users set code_hash=?, code_salt=?, code_expires=?, code_purpose=? where username=?",
+            (_hash(code, salt), salt, time.time() + 900, purpose, uname))
+    if not n:
+        return ""  # do not reveal whether the account exists
+    what = "verify your email" if purpose == "verify" else "reset your password"
+    try:
+        send_mail(uname, f"MindWell code: {code}",
+                  f"Your MindWell code to {what} is {code}.\nIt works for 15 minutes. "
+                  "If you did not ask for it, ignore this email.")
+    except Exception as err:
+        print("mail failed:", err)
+        return "The email could not be sent. Check the SMTP settings in Secrets."
+    return ""
+
+
+def check_code(email, code, purpose):
+    """Returns (row, '') when the code is right, otherwise (None, error text)."""
+    row = _get_user(email)
+    if row is None or not row.get("code_hash"):
+        _hash(str(code), "00" * 16)
+        return None, "That code is wrong or has expired."
+    if _locked(row):
+        return None, _locked(row)
+    ok = (row.get("code_purpose") == purpose and (row.get("code_expires") or 0) > time.time()
+          and hmac.compare_digest(_hash(str(code).strip(), row["code_salt"]), row["code_hash"]))
+    if not ok:
+        _fail(row)
+        return None, "That code is wrong or has expired."
+    return row, ""
+
+
+# ---------- accounts ----------
+def create_user(email, name, password, age, lang, need_verify):
+    """Returns (user, recovery_code_or_None) or (None, error text)."""
+    uname = email.strip().lower()
+    if not re.fullmatch(EMAIL_RE, uname) or len(uname) > 120:
+        return None, "Enter a valid email address."
     if len(password) < 8:
         return None, "Password needs at least 8 characters."
-    salt, rsalt, code = secrets.token_hex(16), secrets.token_hex(16), _new_code()
-    shown = name.strip() or uname
+    if _get_user(uname):
+        return None, "That email is already registered. Log in, or use Forgot password."
+    salt, rsalt = secrets.token_hex(16), secrets.token_hex(16)
+    code = None if need_verify else _new_code()
     try:
-        with closing(_db()) as con, con:
-            cur = con.execute(
-                "insert into users(username,name,pw_hash,pw_salt,rec_hash,rec_salt,age,lang,created) "
-                "values(?,?,?,?,?,?,?,?,?)",
-                (uname, shown, _hash(password, salt), salt, _hash(_norm_code(code), rsalt), rsalt, age, lang,
-                 datetime.now().isoformat(timespec="seconds")))
-            uid = cur.lastrowid
-    except sqlite3.IntegrityError:
-        return None, "That username is already taken."
-    return {"id": uid, "username": uname, "name": shown, "age": age}, code
+        uid = run("insert into users(username,name,pw_hash,pw_salt,rec_hash,rec_salt,age,lang,created,verified) "
+                  "values(?,?,?,?,?,?,?,?,?,?)",
+                  (uname, name.strip() or uname.split("@")[0], _hash(password, salt), salt,
+                   _hash(_norm_code(code), rsalt) if code else None, rsalt if code else None, age, lang,
+                   datetime.now().isoformat(timespec="seconds"), 0 if need_verify else 1), "id")
+    except Exception as err:
+        if "unique" in str(err).lower() or "duplicate" in str(err).lower():
+            return None, "That email is already registered."
+        raise
+    return {"id": uid, "username": uname, "name": name.strip() or uname.split("@")[0], "age": age}, code
 
 
-def login_user(username, password):
-    """Returns (user, "") or (None, error text)."""
-    with closing(_db()) as con, con:
-        row = con.execute("select * from users where username=?", (username.strip().lower(),)).fetchone()
-        if row is None:
-            _hash(password, "00" * 16)  # same work as a real check
-            return None, "Wrong username or password."
-        if _locked(row):
-            return None, _locked(row)
-        if hmac.compare_digest(_hash(password, row["pw_salt"]), row["pw_hash"]):
-            con.execute("update users set failed=0 where id=?", (row["id"],))
-            return _user_dict(row), ""
-        _fail(con, row)
-    return None, "Wrong username or password."
+def login_user(email, password):
+    """Returns (user, '') or (None, error text). The text 'UNVERIFIED' means the email is not confirmed yet."""
+    row = _get_user(email)
+    if row is None:
+        _hash(password, "00" * 16)  # same work as a real check
+        return None, "Wrong email or password."
+    if _locked(row):
+        return None, _locked(row)
+    if hmac.compare_digest(_hash(password, row["pw_salt"]), row["pw_hash"]):
+        run("update users set failed=0 where id=?", (row["id"],))
+        if row.get("verified") == 0:
+            return None, "UNVERIFIED"
+        return _user_dict(row), ""
+    _fail(row)
+    return None, "Wrong email or password."
 
 
-def reset_password(username, code, new_password):
-    """Returns (new_recovery_code, "") or (None, error text)."""
+def verify_email(email, code):
+    row, err = check_code(email, code, "verify")
+    if not row:
+        return None, err
+    run("update users set verified=1, code_hash=null, failed=0 where id=?", (row["id"],))
+    return _user_dict(row), ""
+
+
+def reset_with_code(email, code, new_password):
+    if len(new_password) < 8:
+        return "New password needs at least 8 characters."
+    row, err = check_code(email, code, "reset")
+    if not row:
+        return err
+    salt = secrets.token_hex(16)
+    run("update users set pw_hash=?, pw_salt=?, code_hash=null, failed=0, verified=1 where id=?",
+        (_hash(new_password, salt), salt, row["id"]))
+    return ""
+
+
+def reset_password(email, code, new_password):
+    """Recovery-code reset, used only when email is not set up. Returns (new_code, '') or (None, error)."""
     if len(new_password) < 8:
         return None, "New password needs at least 8 characters."
-    with closing(_db()) as con, con:
-        row = con.execute("select * from users where username=?", (username.strip().lower(),)).fetchone()
-        if row is None or not row["rec_hash"]:
-            _hash(code, "00" * 16)
-            return None, "Username or recovery code is wrong."
-        if _locked(row):
-            return None, _locked(row)
-        if not hmac.compare_digest(_hash(_norm_code(code), row["rec_salt"]), row["rec_hash"]):
-            _fail(con, row)
-            return None, "Username or recovery code is wrong."
-        salt, rsalt, fresh = secrets.token_hex(16), secrets.token_hex(16), _new_code()
-        con.execute("update users set pw_hash=?, pw_salt=?, rec_hash=?, rec_salt=?, failed=0 where id=?",
-                    (_hash(new_password, salt), salt, _hash(_norm_code(fresh), rsalt), rsalt, row["id"]))
+    row = _get_user(email)
+    if row is None or not row.get("rec_hash"):
+        _hash(code, "00" * 16)
+        return None, "Email or recovery code is wrong."
+    if _locked(row):
+        return None, _locked(row)
+    if not hmac.compare_digest(_hash(_norm_code(code), row["rec_salt"]), row["rec_hash"]):
+        _fail(row)
+        return None, "Email or recovery code is wrong."
+    salt, rsalt, fresh = secrets.token_hex(16), secrets.token_hex(16), _new_code()
+    run("update users set pw_hash=?, pw_salt=?, rec_hash=?, rec_salt=?, failed=0 where id=?",
+        (_hash(new_password, salt), salt, _hash(_norm_code(fresh), rsalt), rsalt, row["id"]))
     return fresh, ""
 
 
 def save_session(uid, data, sid=None):
     fields = (data.get("wellness"), data.get("state"), data.get("risk"), data.get("checkup_score"),
               json.dumps(data, ensure_ascii=False, default=str))
-    with closing(_db()) as con, con:
-        if sid:
-            cur = con.execute("update sessions set wellness=?, state=?, risk=?, checkup_score=?, data=? "
-                              "where id=? and user_id=?", fields + (sid, uid))
-            if cur.rowcount:
-                return sid
-        return con.execute("insert into sessions(user_id,created,wellness,state,risk,checkup_score,data) "
-                           "values(?,?,?,?,?,?,?)",
-                           (uid, datetime.now().isoformat(timespec="seconds")) + fields).lastrowid
+    if sid:
+        n = run("update sessions set wellness=?, state=?, risk=?, checkup_score=?, data=? where id=? and user_id=?",
+                fields + (sid, uid))
+        if n:
+            return sid
+    return run("insert into sessions(user_id,created,wellness,state,risk,checkup_score,data) values(?,?,?,?,?,?,?)",
+               (uid, datetime.now().isoformat(timespec="seconds")) + fields, "id")
 
 
-def list_sessions(uid):
-    with closing(_db()) as con:
-        rows = con.execute("select * from sessions where user_id=? order by id", (uid,)).fetchall()
+def _parse_sessions(rows):
     out = []
     for r in rows:
         try:
             data = json.loads(r["data"])
-        except ValueError:
+        except (TypeError, ValueError):
             data = {}
-        out.append({"id": r["id"], "created": r["created"], "wellness": r["wellness"], "state": r["state"],
+        out.append({"id": r["id"], "user_id": r["user_id"], "created": r["created"], "wellness": r["wellness"], "state": r["state"],
                     "risk": r["risk"], "checkup_score": r["checkup_score"], "data": data})
     return out
 
 
+def list_sessions(uid):
+    return _parse_sessions(run("select * from sessions where user_id=? order by id", (uid,), "all"))
+
+
 def delete_user(uid):
-    with closing(_db()) as con, con:
-        con.execute("delete from sessions where user_id=?", (uid,))
-        con.execute("delete from users where id=?", (uid,))
+    run("delete from sessions where user_id=?", (uid,))
+    run("delete from users where id=?", (uid,))
+
+
+# ---------- admin ----------
+@st.cache_resource
+def _admin_throttle():
+    return {"fails": 0, "until": 0.0}
+
+
+def admin_login(email, password):
+    """Returns an error text, or '' when the admin details are right."""
+    want_e, want_p = get_secret("ADMIN_EMAIL"), get_secret("ADMIN_PASSWORD")
+    if not (want_e and want_p):
+        return "Admin is not set up. Add ADMIN_EMAIL and ADMIN_PASSWORD to Secrets."
+    t = _admin_throttle()
+    if t["until"] > time.time():
+        return "Too many wrong attempts. Try again in a few minutes."
+    ok = (hmac.compare_digest(email.strip().lower().encode(), want_e.strip().lower().encode())
+          and hmac.compare_digest(password.encode(), want_p.encode()))
+    if ok:
+        t["fails"] = 0
+        return ""
+    t["fails"] += 1
+    if t["fails"] >= 5:
+        t["fails"], t["until"] = 0, time.time() + 300
+    time.sleep(1.5)
+    return "Wrong admin email or password."
+
+
+def admin_users():
+    return run("select u.id, u.username, u.name, u.age, u.created, u.verified, count(s.id) as sessions, "
+               "max(s.created) as last_session from users u left join sessions s on s.user_id=u.id "
+               "group by u.id, u.username, u.name, u.age, u.created, u.verified order by u.id desc", (), "all")
+
+
+def admin_page():
+    ss = st.session_state
+    st.markdown(STEP_CSS, unsafe_allow_html=True)
+    top, out = st.columns([5, 1])
+    top.title("🛡️ MindWell admin")
+    out.button("🚪 Log out", on_click=logout, key="admin_out", width="stretch")
+    st.caption("You can see account details and saved summaries (scores, check-up answers, analysis). "
+               "Chat text is never stored. Handle this information as private health data.")
+    try:
+        users = admin_users()
+        all_rows = _parse_sessions(run("select * from sessions order by id desc", (), "all"))
+    except Exception as err:
+        print("admin load failed:", err)
+        st.error("Could not read the database: " + str(err)[:200])
+        return
+    names = {u["id"]: u for u in users}
+    high = [r for r in all_rows if r["risk"] == "high"]
+    m = st.columns(4)
+    m[0].metric("People", len(users))
+    m[1].metric("Email verified", sum(1 for u in users if u["verified"] != 0))
+    m[2].metric("Saved sessions", len(all_rows))
+    m[3].metric("High-risk sessions", len(high))
+    st.caption("Storage: " + ("Postgres (online database)" if PG else "SQLite file on this machine. "
+               "Online, add DATABASE_URL to Secrets or data is lost on restart."))
+    t_users, t_sessions, t_high = st.tabs(["👥 People", "🗂️ All sessions", "🚨 High risk"])
+    with t_users:
+        q = st.text_input("Search name or email", key="adm_q").strip().lower()
+        shown = [u for u in users if q in (u["username"] + " " + (u["name"] or "")).lower()]
+        if shown:
+            df = pd.DataFrame([{"Name": u["name"], "Email": u["username"], "Age": u["age"],
+                                "Joined": (u["created"] or "")[:10], "Verified": u["verified"] != 0,
+                                "Sessions": u["sessions"], "Last session": (u["last_session"] or "")[:10]} for u in shown])
+            st.dataframe(df, hide_index=True, width="stretch")
+            st.download_button("⬇️ Download people (CSV)", df.to_csv(index=False), "mindwell_people.csv", "text/csv", key="adm_csv")
+            pick = st.selectbox("Open a person", [u["id"] for u in shown],
+                                format_func=lambda i: f"{names[i]['name']} ({names[i]['username']})", key="adm_pick")
+            rows = [r for r in all_rows if r["user_id"] == pick]
+            st.markdown(f"#### {names[pick]['name']}: {len(rows)} saved session(s)")
+            for r in rows:
+                nar = r["data"].get("narrative") or {}
+                cu = r["data"].get("checkup")
+                with st.expander(f"{r['created'][:16].replace('T', ' ')} · {r['state']} · wellness {r['wellness']} · risk {r['risk']}"):
+                    st.write(nar.get("overview", "No written analysis saved."))
+                    if cu:
+                        st.markdown(f"**Check-up: {cu['score']}/{cu['max']} ({cu['level']})**")
+                        for x in cu["qa"]:
+                            st.markdown(f"- {x['q']} → *{x['a']}*")
+                    for k, label in (("concerns", "Areas to watch"), ("plan_short", "Plan this week")):
+                        if nar.get(k):
+                            st.markdown(f"**{label}**\n" + "\n".join(f"- {t}" for t in nar[k]))
+            with st.expander("Delete this person"):
+                sure = st.checkbox("Delete this account and all its sessions permanently.", key="adm_del_ok")
+                if st.button("Delete now", disabled=not sure, key="adm_del"):
+                    delete_user(pick)
+                    st.rerun()
+        else:
+            st.info("No people found yet.")
+    with t_sessions:
+        if all_rows:
+            df = pd.DataFrame([{"Date": r["created"][:16].replace("T", " "),
+                                "Person": names.get(r["user_id"], {}).get("name", "(deleted)"), "State": r["state"],
+                                "Wellness": r["wellness"], "Check-up": r["checkup_score"], "Risk": r["risk"]}
+                               for r in all_rows])
+            st.dataframe(df, hide_index=True, width="stretch")
+            st.download_button("⬇️ Download sessions (CSV)", df.to_csv(index=False),
+                               "mindwell_sessions.csv", "text/csv", key="adm_csv2")
+        else:
+            st.info("No sessions saved yet.")
+    with t_high:
+        if high:
+            for r in high:
+                st.error(f"{r['created'][:16].replace('T', ' ')} · {r['state']} · wellness {r['wellness']}")
+        else:
+            st.success("No high-risk sessions saved.")
 
 
 # ---------- session helpers ----------
@@ -1675,10 +1918,37 @@ def show_analysis():
         st.rerun()
 
 
-# ---------- login, sign up and guest page ----------
+# ---------- login, sign up, guest and admin page ----------
 def finish_auth():
     st.session_state.show_recovery = None
     st.session_state.page = "app"
+
+
+def verify_screen(email):
+    ss = st.session_state
+    st.markdown('<div class="authhead"><h1>📧 Check your email</h1>'
+                f'<p>We sent a 6-digit code to <b>{html.escape(email)}</b>. It works for 15 minutes.</p></div>',
+                unsafe_allow_html=True)
+    if ss.get("pending_verify_error"):
+        st.error(ss.pop("pending_verify_error"))
+    with st.form("verify"):
+        code = st.text_input("6-digit code", max_chars=6)
+        ok = st.form_submit_button("Verify and continue", width="stretch")
+    if ok:
+        user, err = verify_email(email, code)
+        if user:
+            ss.pending_verify = None
+            start_user(user)
+            ss.page = "app"
+            st.rerun()
+        st.error(err)
+    c1, c2 = st.columns(2)
+    if c1.button("Send a new code", key="resend", width="stretch"):
+        err = send_code(email, "verify")
+        (st.error if err else st.success)(err or "A new code was sent.")
+    if c2.button("← Use another email", key="verify_back", width="stretch"):
+        ss.pending_verify = None
+        st.rerun()
 
 
 def auth_page():
@@ -1690,64 +1960,127 @@ def auth_page():
             st.markdown('<div class="authhead"><h1>🎉 Account ready</h1></div>', unsafe_allow_html=True)
             st.markdown("**Your recovery code** (use it if you forget your password):")
             st.code(ss.show_recovery, language=None)
-            st.markdown('<div class="note">Save this code somewhere safe now. It is shown only once, and MindWell '
-                        'cannot send it again because there is no email on file.</div>', unsafe_allow_html=True)
+            st.markdown('<div class="note">Save this code somewhere safe now. It is shown only once, and email is '
+                        'not set up on this server, so it cannot be sent again.</div>', unsafe_allow_html=True)
             st.button("I saved it. Continue", on_click=finish_auth, key="rc_ok", width="stretch")
+            return
+        if ss.get("pending_verify"):
+            verify_screen(ss.pending_verify)
             return
         st.button("← Back", on_click=go, args=("intro",), key="auth_back")
         st.markdown('<div class="authhead"><h1>Welcome to MindWell</h1><p>Sign in to keep your progress and get '
                     'a more personal experience.</p></div>', unsafe_allow_html=True)
-        t_login, t_sign, t_guest = st.tabs(["🔑 Log in", "✨ Sign up", "👤 Guest"])
+        t_login, t_sign, t_guest, t_admin = st.tabs(["🔑 Log in", "✨ Sign up", "👤 Guest", "🛡️ Admin"])
+        emailing = mail_ready()
         with t_login:
             with st.form("login"):
-                u = st.text_input("Username")
-                p = st.text_input("Password", type="password")
+                u = st.text_input("Email", key="li_email")
+                p = st.text_input("Password", type="password", key="li_pw")
                 go_login = st.form_submit_button("Log in", width="stretch")
             if go_login:
-                user, err = login_user(u, p)
-                if user:
-                    start_user(user)
-                    ss.page = "app"
-                    st.rerun()
-                st.error(err)
-            with st.expander("Forgot password?"):
-                with st.form("reset"):
-                    ru = st.text_input("Username", key="ru")
-                    rc = st.text_input("Recovery code", key="rc", placeholder="ABCD-1234-EF56-7890")
-                    rp = st.text_input("New password", type="password", key="rp")
-                    go_reset = st.form_submit_button("Reset password")
-                if go_reset:
-                    fresh, err = reset_password(ru, rc, rp)
-                    if fresh:
-                        st.success("Password changed. Save your NEW recovery code, then log in.")
-                        st.code(fresh, language=None)
+                try:
+                    user, err = login_user(u, p)
+                    if err == "UNVERIFIED":
+                        ss.pending_verify = u.strip().lower()
+                        mail_err = send_code(u, "verify") if emailing else ""
+                        if mail_err:
+                            st.error(mail_err)
+                        else:
+                            st.rerun()
+                    elif user:
+                        start_user(user)
+                        ss.page = "app"
+                        st.rerun()
                     else:
                         st.error(err)
+                except RuntimeError as err:
+                    st.error(str(err))
+                except Exception as err:
+                    print("login failed:", err)
+                    st.error("The database could not be reached. Please try again in a moment.")
+            with st.expander("Forgot password?"):
+                if emailing:
+                    with st.form("reset_ask"):
+                        re_ = st.text_input("Your email", key="rq_email")
+                        ask = st.form_submit_button("Email me a reset code")
+                    if ask:
+                        try:
+                            err = send_code(re_, "reset")
+                            if err:
+                                st.error(err)
+                            else:
+                                ss.reset_for = re_.strip().lower()
+                                st.success("If that email has an account, a 6-digit code is on its way.")
+                        except Exception as err:
+                            print("reset mail failed:", err)
+                            st.error("Could not send the email right now.")
+                    if ss.get("reset_for"):
+                        with st.form("reset_do"):
+                            rc = st.text_input("6-digit code", max_chars=6, key="rc6")
+                            rp = st.text_input("New password", type="password", key="rp")
+                            do = st.form_submit_button("Change my password")
+                        if do:
+                            err = reset_with_code(ss.reset_for, rc, rp)
+                            if err:
+                                st.error(err)
+                            else:
+                                ss.reset_for = None
+                                st.success("Password changed. You can log in now.")
+                else:
+                    with st.form("reset"):
+                        ru = st.text_input("Email", key="ru")
+                        rc = st.text_input("Recovery code", key="rc", placeholder="ABCD-1234-EF56-7890")
+                        rp = st.text_input("New password", type="password", key="rp2")
+                        go_reset = st.form_submit_button("Reset password")
+                    if go_reset:
+                        fresh, err = reset_password(ru, rc, rp)
+                        if fresh:
+                            st.success("Password changed. Save your NEW recovery code, then log in.")
+                            st.code(fresh, language=None)
+                        else:
+                            st.error(err)
         with t_sign:
             with st.form("signup"):
                 name = st.text_input("Your name")
-                uname = st.text_input("Choose a username", help="3 to 40 letters, numbers or . _ @ -")
+                email = st.text_input("Email", key="su_email",
+                                      help="Used to log in and to reset your password." if emailing else None)
                 pw = st.text_input("Password (8 or more characters)", type="password")
                 pw2 = st.text_input("Confirm password", type="password")
                 age = st.number_input("Age (optional)", 5, 100, value=None)
                 ok1 = st.checkbox("I am 18 or older, or I have a parent or guardian's permission.")
-                ok2 = st.checkbox("I understand MindWell is an AI wellness tool, not a doctor, and that a summary of "
-                                  "each check-up (not my chat text) is saved to my account.")
+                ok2 = st.checkbox("I understand MindWell is an AI wellness tool, not a doctor. A summary of each "
+                                  "check-up (scores, answers and analysis, not my chat text) is saved to my account "
+                                  "and can be seen by the MindWell administrator.")
                 go_sign = st.form_submit_button("Create my account", width="stretch")
             if go_sign:
-                if not (name.strip() and uname.strip() and pw):
-                    st.error("Please fill in your name, username and password.")
+                if not (name.strip() and email.strip() and pw):
+                    st.error("Please fill in your name, email and password.")
                 elif pw != pw2:
                     st.error("The two passwords do not match.")
                 elif not (ok1 and ok2):
                     st.error("Please tick both boxes to continue.")
                 else:
-                    user, code = create_user(uname, name, pw, int(age) if age else None, ss.get("lang", "Auto detect"))
-                    if user:
-                        start_user(user)
-                        ss.show_recovery = code
-                        st.rerun()
-                    st.error(code)
+                    try:
+                        user, code = create_user(email, name, pw, int(age) if age else None,
+                                                 ss.get("lang", "Auto detect"), emailing)
+                        if not user:
+                            st.error(code)
+                        elif emailing:
+                            ss.last_mail = 0
+                            err = send_code(email, "verify")
+                            ss.pending_verify = user["username"]
+                            if err:
+                                ss.pending_verify_error = err
+                            st.rerun()
+                        else:
+                            start_user(user)
+                            ss.show_recovery = code
+                            st.rerun()
+                    except RuntimeError as err:
+                        st.error(str(err))
+                    except Exception as err:
+                        print("signup failed:", err)
+                        st.error("The database could not be reached. Please try again in a moment.")
             st.caption("Passwords are stored only as salted hashes. Please do not reuse an important password.")
         with t_guest:
             st.write("Try MindWell without an account. Nothing is saved once you close the page, and the progress "
@@ -1755,6 +2088,18 @@ def auth_page():
             if st.button("Continue as guest", key="guest_go", width="stretch"):
                 ss.guest, ss.page = True, "app"
                 st.rerun()
+        with t_admin:
+            with st.form("admin_form"):
+                ae = st.text_input("Admin email", key="ad_email")
+                ap = st.text_input("Admin password", type="password", key="ad_pw")
+                go_admin = st.form_submit_button("Open admin", width="stretch")
+            if go_admin:
+                err = admin_login(ae, ap)
+                if err:
+                    st.error(err)
+                else:
+                    ss.admin = True
+                    st.rerun()
 
 
 # ───────────────────────── State ─────────────────────────
@@ -1770,6 +2115,9 @@ for _k in PROFILE_KEYS:
     if _k in st.session_state:
         st.session_state[_k] = st.session_state[_k]
 
+if st.session_state.get("admin"):
+    admin_page()
+    st.stop()
 if st.session_state.page == "intro":
     intro_page()
     st.stop()
@@ -1784,7 +2132,7 @@ with st.sidebar:
     st.button("🏠 Introduction", on_click=go, args=("intro",), width="stretch")
     _u = st.session_state.user
     if _u:
-        st.markdown(f"👤 **{html.escape(_u['name'])}**  \n<small>@{html.escape(_u['username'])}</small>", unsafe_allow_html=True)
+        st.markdown(f"👤 **{html.escape(_u['name'])}**  \n<small>{html.escape(_u['username'])}</small>", unsafe_allow_html=True)
         if st.button("💾 Save this session", use_container_width=True, key="save_now"):
             st.toast("Saved to your account." if save_current_session() else "Talk a little first, then save.")
         st.button("🚪 Log out", on_click=logout, use_container_width=True, key="logout_btn")
