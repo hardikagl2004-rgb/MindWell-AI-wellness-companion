@@ -1805,6 +1805,19 @@ def admin_page():
     m[3].metric("High-risk sessions", len(high))
     st.caption("Storage: " + ("Postgres (online database)" if PG else "SQLite file on this machine. "
                "Online, add DATABASE_URL to Secrets or data is lost on restart."))
+    with st.expander("📧 Email check (use this if codes do not arrive)"):
+        st.write(f"SMTP_USER set: **{bool(get_secret('SMTP_USER'))}**  ·  SMTP_PASSWORD set: **{bool(get_secret('SMTP_PASSWORD'))}**"
+                 f"  ·  Sending from: **{get_secret('SMTP_FROM') or get_secret('SMTP_USER') or 'not set'}**")
+        if st.button("Send a test email to myself", key="mail_test"):
+            to = get_secret("ADMIN_EMAIL")
+            if not mail_ready():
+                st.error("SMTP_USER or SMTP_PASSWORD is missing in Secrets.")
+            else:
+                try:
+                    send_mail(to, "MindWell test email", "If you can read this, MindWell email works.")
+                    st.success(f"Sent to {to}. Check Inbox and Spam.")
+                except Exception as err:
+                    st.error(f"{type(err).__name__}: {str(err)[:300]}")
     t_users, t_sessions, t_high = st.tabs(["👥 People", "🗂️ All sessions", "🚨 High risk"])
     with t_users:
         q = st.text_input("Search name or email", key="adm_q").strip().lower()
