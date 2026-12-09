@@ -16,7 +16,7 @@ import re
 import secrets
 import sqlite3
 import time
-from datetime import datetime, time as dtime
+from datetime import datetime, time as dtime, timedelta, timezone
 
 import altair as alt
 import pandas as pd
@@ -362,10 +362,13 @@ def ask_ai(history, text, audio, language):
     rule = ("Reply in the same language and script style the user uses."
             if language == "Auto detect" else f"Always reply in {language}.")
 
+    recent = list(history[-8:])
+    while recent and recent[0]["role"] != "user":
+        recent.pop(0)  # Gemini wants the conversation to start with the person's turn
     contents = [
         types.Content(role="user" if m["role"] == "user" else "model",
                       parts=[types.Part.from_text(text=m["content"])])
-        for m in history[-8:]
+        for m in recent
     ]
     if audio:
         parts = [types.Part.from_text(text="This is my voice message."),
@@ -1556,7 +1559,7 @@ def mail_ready():
     return bool(get_secret("SMTP_USER") and get_secret("SMTP_PASSWORD"))
 
 
-def send_mail(to, subject, text):
+def send_mail(to, subject, text, html_body=None):
     import smtplib
     from email.message import EmailMessage
     user, pw = get_secret("SMTP_USER"), (get_secret("SMTP_PASSWORD") or "").replace(" ", "")
@@ -1564,31 +1567,55 @@ def send_mail(to, subject, text):
     msg["From"] = f"MindWell <{get_secret('SMTP_FROM') or user}>"
     msg["To"], msg["Subject"] = to, subject
     msg.set_content(text)
+    if html_body:
+        msg.add_alternative(html_body, subtype="html")
     with smtplib.SMTP_SSL(get_secret("SMTP_HOST") or "smtp.gmail.com", 465, timeout=20) as s:
         s.login(user, pw)
         s.send_message(msg)
 
 
 def send_code(email, purpose):
-    """Email a 6-digit code (15 minutes). Returns an error text, or '' when sent or when no such account."""
+    """Email a 6-digit code (10 minutes). Returns an error text, or '' when sent or when no such account."""
     ss = st.session_state
-    if time.time() - ss.get("last_mail", 0) < 30:
-        return "Please wait 30 seconds before asking for another code."
-    ss.last_mail = time.time()
     uname = email.strip().lower()
+    if not re.fullmatch(EMAIL_RE, uname):
+        return "Enter a valid email address."
+    wait = 30 - (time.time() - ss.get("last_mail", 0))
+    if wait > 0:
+        return f"Please wait {int(wait) + 1} seconds before asking for another code."
     code, salt = f"{secrets.randbelow(10 ** 6):06d}", secrets.token_hex(16)
     n = run("update users set code_hash=?, code_salt=?, code_expires=?, code_purpose=? where username=?",
-            (_hash(code, salt), salt, time.time() + 900, purpose, uname))
+            (_hash(code, salt), salt, time.time() + 600, purpose, uname))
     if not n:
+        ss.last_mail = time.time()
         return ""  # do not reveal whether the account exists
-    what = "verify your email" if purpose == "verify" else "reset your password"
+    purpose_text = ("verifying your MindWell email" if purpose == "verify" else "resetting your MindWell password")
+    action = "create your MindWell account" if purpose == "verify" else "reset your MindWell password"
+    stamp = datetime.now(timezone(timedelta(hours=5, minutes=30))).strftime("%Y-%m-%d %H:%M:%S")
+    name = (run("select name from users where username=?", (uname,), "one") or {}).get("name") or "MindWell User"
+    plain = (f"Dear {name},\n\nYou are attempting to {action}.\n\n"
+             f"Your One-Time Password (OTP) for {purpose_text}, generated at {stamp} IST, is:\n\n{code}\n\n"
+             "This OTP is valid for 10 minutes and not to be shared with anyone.\n"
+             "If you did not initiate this request, please ignore this email.\n\nRegards,\nMindWell Team\n\n"
+             "This is an auto-generated email. Do not reply to this email.")
+    page = (f'<div style="font-family:Arial,Helvetica,sans-serif;font-size:15px;color:#222;max-width:560px;line-height:1.5">'
+            f"<p>Dear {html.escape(name)},</p><p>You are attempting to {action}.</p>"
+            f"<p>Your One-Time Password (OTP) for {purpose_text}, generated at {stamp} IST, is:</p>"
+            f'<div style="background:#f4f4f4;padding:14px 16px;font-size:28px;font-weight:bold;letter-spacing:6px">{code}</div>'
+            "<p>This OTP is valid for 10 minutes and not to be shared with anyone.<br>"
+            "If you did not initiate this request, please ignore this email.</p>"
+            "<p>Regards,<br><b>MindWell Team</b></p><hr style=\"border:none;border-top:1px solid #ddd\">"
+            '<p style="font-style:italic;font-size:13px">This is an auto-generated email. Do not reply to this email.</p></div>')
     try:
-        send_mail(uname, f"MindWell code: {code}",
-                  f"Your MindWell code to {what} is {code}.\nIt works for 15 minutes. "
-                  "If you did not ask for it, ignore this email.")
+        send_mail(uname, ("Your OTP to access MindWell account" if purpose == "verify"
+                          else "Your OTP to reset MindWell password"), plain, page)
     except Exception as err:
-        print("mail failed:", err)
-        return "The email could not be sent. Check the SMTP settings in Secrets."
+        print("mail failed:", type(err).__name__, err)
+        if "Authentication" in type(err).__name__ or "535" in str(err):
+            return ("Gmail rejected the login. In Secrets, SMTP_USER must be your Gmail address and SMTP_PASSWORD "
+                    "the 16-letter App Password (not your normal password).")
+        return f"The email could not be sent ({type(err).__name__}). Check the SMTP settings in Secrets."
+    ss.last_mail = time.time()
     return ""
 
 
@@ -2029,7 +2056,7 @@ def finish_auth():
 def verify_screen(email):
     ss = st.session_state
     st.markdown('<div class="authhead"><h1>📧 Check your email</h1>'
-                f'<p>We sent a 6-digit code to <b>{html.escape(email)}</b>. It works for 15 minutes.</p></div>',
+                f'<p>We sent a 6-digit code to <b>{html.escape(email)}</b>. It works for 10 minutes.</p></div>',
                 unsafe_allow_html=True)
     if ss.get("pending_verify_error"):
         st.error(ss.pop("pending_verify_error"))
@@ -2053,6 +2080,67 @@ def verify_screen(email):
         st.rerun()
 
 
+def reset_screen():
+    """A separate full page for resetting a forgotten password."""
+    ss = st.session_state
+    st.button("← Back to log in", on_click=lambda: ss.update(auth_view=None, reset_for=None), key="reset_back")
+    st.markdown('<div class="authhead"><h1>🔐 Reset password</h1></div>', unsafe_allow_html=True)
+    if mail_ready():
+        if not ss.get("reset_for"):
+            st.markdown('<div class="authhead"><p>Step 1 of 2: enter your email and we will send a 6-digit code.</p></div>',
+                        unsafe_allow_html=True)
+            with st.form("reset_ask"):
+                re_ = st.text_input("Your email", key="rq_email")
+                ask = st.form_submit_button("Email me a reset code", width="stretch")
+            if ask:
+                try:
+                    err = send_code(re_, "reset")
+                    if err:
+                        st.error(err)
+                    else:
+                        ss.reset_for = re_.strip().lower()
+                        st.rerun()
+                except Exception as err:
+                    print("reset mail failed:", err)
+                    st.error("Could not reach the database or email right now. Please try again.")
+        else:
+            st.markdown(f'<div class="authhead"><p>Step 2 of 2: enter the code sent to <b>{html.escape(ss.reset_for)}</b> '
+                        'and choose a new password. If that email has an account, the code arrives within a minute '
+                        '(check Spam).</p></div>', unsafe_allow_html=True)
+            with st.form("reset_do"):
+                rc = st.text_input("6-digit code", max_chars=6, key="rc6")
+                rp = st.text_input("New password (8 or more characters)", type="password", key="rp")
+                do = st.form_submit_button("Change my password", width="stretch")
+            if do:
+                err = reset_with_code(ss.reset_for, rc, rp)
+                if err:
+                    st.error(err)
+                else:
+                    ss.update(auth_view=None, reset_for=None, flash="Password changed. You can log in now.")
+                    st.rerun()
+            c1, c2 = st.columns(2)
+            if c1.button("Send a new code", key="reset_again", width="stretch"):
+                err = send_code(ss.reset_for, "reset")
+                (st.error if err else st.success)(err or "A new code was sent.")
+            if c2.button("Use another email", key="reset_other", width="stretch"):
+                ss.reset_for = None
+                st.rerun()
+    else:
+        st.info("Email codes are not switched on for this server. Use your recovery code instead.")
+        with st.form("reset"):
+            ru = st.text_input("Email", key="ru")
+            rc = st.text_input("Recovery code", key="rc", placeholder="ABCD-1234-EF56-7890")
+            rp = st.text_input("New password", type="password", key="rp2")
+            go_reset = st.form_submit_button("Reset password")
+        if go_reset:
+            fresh, err = reset_password(ru, rc, rp)
+            if fresh:
+                st.success("Password changed. Save your NEW recovery code, then log in.")
+                st.code(fresh, language=None)
+            else:
+                st.error(err)
+
+
 def auth_page():
     ss = st.session_state
     st.markdown(AUTH_CSS, unsafe_allow_html=True)
@@ -2069,6 +2157,11 @@ def auth_page():
         if ss.get("pending_verify"):
             verify_screen(ss.pending_verify)
             return
+        if ss.get("auth_view") == "reset":
+            reset_screen()
+            return
+        if ss.get("flash"):
+            st.success(ss.pop("flash"))
         st.button("← Back", on_click=go, args=("intro",), key="auth_back")
         st.markdown('<div class="authhead"><h1>Welcome to MindWell</h1><p>Sign in to keep your progress and get '
                     'a more personal experience.</p></div>', unsafe_allow_html=True)
@@ -2108,47 +2201,8 @@ def auth_page():
                 except Exception as err:
                     print("login failed:", err)
                     st.error("The database could not be reached. Please try again in a moment.")
-            with st.expander("Forgot password?"):
-                if emailing:
-                    with st.form("reset_ask"):
-                        re_ = st.text_input("Your email", key="rq_email")
-                        ask = st.form_submit_button("Email me a reset code")
-                    if ask:
-                        try:
-                            err = send_code(re_, "reset")
-                            if err:
-                                st.error(err)
-                            else:
-                                ss.reset_for = re_.strip().lower()
-                                st.success("If that email has an account, a 6-digit code is on its way.")
-                        except Exception as err:
-                            print("reset mail failed:", err)
-                            st.error("Could not send the email right now.")
-                    if ss.get("reset_for"):
-                        with st.form("reset_do"):
-                            rc = st.text_input("6-digit code", max_chars=6, key="rc6")
-                            rp = st.text_input("New password", type="password", key="rp")
-                            do = st.form_submit_button("Change my password")
-                        if do:
-                            err = reset_with_code(ss.reset_for, rc, rp)
-                            if err:
-                                st.error(err)
-                            else:
-                                ss.reset_for = None
-                                st.success("Password changed. You can log in now.")
-                else:
-                    with st.form("reset"):
-                        ru = st.text_input("Email", key="ru")
-                        rc = st.text_input("Recovery code", key="rc", placeholder="ABCD-1234-EF56-7890")
-                        rp = st.text_input("New password", type="password", key="rp2")
-                        go_reset = st.form_submit_button("Reset password")
-                    if go_reset:
-                        fresh, err = reset_password(ru, rc, rp)
-                        if fresh:
-                            st.success("Password changed. Save your NEW recovery code, then log in.")
-                            st.code(fresh, language=None)
-                        else:
-                            st.error(err)
+            st.button("Forgot password?", on_click=lambda: st.session_state.update(auth_view="reset"),
+                      key="forgot_btn")
         with t_sign:
             with st.form("signup"):
                 name = st.text_input("Your name")
@@ -2191,6 +2245,9 @@ def auth_page():
                     except Exception as err:
                         print("signup failed:", err)
                         st.error("The database could not be reached. Please try again in a moment.")
+            if not emailing:
+                st.warning("Email codes are not switched on for this server, so accounts are created without email "
+                           "verification and a recovery code is used instead.")
             st.caption("Passwords are stored only as salted hashes. Please do not reuse an important password.")
         with t_guest:
             st.write("Try MindWell without an account. Nothing is saved once you close the page, and the progress "
@@ -2713,6 +2770,20 @@ with progress_tab:
         export = json.dumps({"user": {"name": u["name"], "username": u["username"]}, "sessions": rows},
                             ensure_ascii=False, indent=2, default=str)
         st.download_button("⬇️ Download all my data", export, "MindWell_my_data.json", "application/json", key="dl_data")
+        with st.expander("Change my password"):
+            if not mail_ready():
+                st.info("Changing the password by email code is not switched on for this server yet.")
+            else:
+                if st.button("📧 Email me a 6-digit code", key="cp_send"):
+                    err = send_code(u["username"], "reset")
+                    (st.error if err else st.success)(err or f"A code was sent to {u['username']}.")
+                with st.form("cp_form"):
+                    cp_code = st.text_input("6-digit code", max_chars=6, key="cp_code")
+                    cp_new = st.text_input("New password (8 or more characters)", type="password", key="cp_new")
+                    cp_go = st.form_submit_button("Change password")
+                if cp_go:
+                    err = reset_with_code(u["username"], cp_code, cp_new)
+                    (st.error if err else st.success)(err or "Password changed.")
         with st.expander("Delete my account"):
             sure = st.checkbox("I understand this permanently deletes my account and every saved session.", key="del_ok")
             if st.button("Delete my account now", disabled=not sure, key="del_go"):
